@@ -27,6 +27,11 @@ from . import config, eos, oms, shell
 MINIMUM_LS_PER_BATCH = 1
 MAXIMUM_LS_PER_JOB = 1
 
+# How long to keep latching onto and waiting on a run before giving up on it, whatever its file counts
+# (_still_have_time). Overridable per calibration (step_2_config.maxLatchTimeHours): scenario-player/seed.py's setup
+# shortens it, so that a run that never gets a calibration's files reaches "final" in minutes.
+DEFAULT_MAX_LATCH_TIME_HOURS = 8.0
+
 PROCESSED_LOG_NAME = "allLSProcessed.log"
 EXPECTED_OUTPUTS_LOG_NAME = "expectedOutputs.log"
 RUN_END_LOG_NAME = "runEnd.log"
@@ -42,7 +47,7 @@ class RunContext:
     working_dir: Path
     calib_config: dict
     ngt_params: dict
-    max_latch_time_hours: float = 8.0
+    max_latch_time_hours: float = DEFAULT_MAX_LATCH_TIME_HOURS
     min_ls_to_process: int = 1
 
 
@@ -69,10 +74,11 @@ def find_new_run(calibration_name):
     calib_config = config.load_calibration_config(calibration_name)
     data_base_path = ngt_params.get("DATA_BASE_PATH", "/data/ngt")
     min_ls_to_process = calib_config["step_2_config"]["minLsToProcess"]
+    max_latch_time_hours = calib_config["step_2_config"].get("maxLatchTimeHours", DEFAULT_MAX_LATCH_TIME_HOURS)
 
     latched = oms.find_new_run(
         calib_config, data_base_path, calibration_name,
-        max_latch_time_hours=8, min_ls_to_process=min_ls_to_process,
+        max_latch_time_hours=max_latch_time_hours, min_ls_to_process=min_ls_to_process,
     )
     if latched is None:
         return None
@@ -110,6 +116,9 @@ def build_run_context(calibration_name, run_number):
         working_dir=working_dir,
         calib_config=calib_config,
         ngt_params=ngt_params,
+        max_latch_time_hours=calib_config["step_2_config"].get(
+            "maxLatchTimeHours", DEFAULT_MAX_LATCH_TIME_HOURS
+        ),
         min_ls_to_process=calib_config["step_2_config"]["minLsToProcess"],
     )
 
