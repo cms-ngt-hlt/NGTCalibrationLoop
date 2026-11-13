@@ -5,10 +5,12 @@ on `daq-dev`, the CMS DAQ development cluster, in the tenant `ngt-sakura`. That 
 it doesn't do. This one says what's different here, and assumes you've read the [one-pod daq-dev page](../daq-dev/README.md),
 whose steps 1 to 3 (the tunnel, the Harbor project, the image) are the same.
 
-What `daq-dev` changes:
+What `daq-dev` changes, all in [`values.yaml`](values.yaml), on top of the chart's own:
 
 - **Volumes:** Postgres on `longhorn` (3 replicas on the workers), the fake data and logs on `trident-csi-nfs-dedicated`
   (NetApp's NFS, the only class whose volumes pods on different nodes can share).
+- **Nodes:** the five pods that mount those, Airflow's four and the tools pod, run on the `rubu` nodes only: NetApp's NFS
+  doesn't mount on the others (see [What's different](#whats-different-from-other-clusters)).
 - **Images from `harbor.cms`:** the same Airflow image as the one-pod's, and Postgres through Harbor's cache of Docker Hub.
 - **An Ingress** at `https://<namespace>.daq-dev.cms.cern.ch`, named after the namespace, so that every instance has its
   own. It's reachable from the CMS network only, with a certificate from the cluster's cert-manager.
@@ -17,10 +19,15 @@ What `daq-dev` changes:
 Nothing here names the namespace: any of the tenant's (`ngt-sakura-...`) gets its own instance. This page uses
 `ngt-sakura-airflow-multipod`, which exists already.
 
-> **Status:** not yet deployed on `daq-dev`. Checked against the cluster, read-only, on 2026-11-13: the StorageClasses
-> and quotas below. The rendered output passes Kyverno's upstream versions of the cluster's policies, except
-> `forbid-cpu-limits` as for the one-pod. It's tested on kind as the generic page says. Writing to NetApp's NFS
-> volumes as the image's user is the step most likely to need adjusting. If a step differs, please correct this page.
+> **Status:** deployed on 2026-11-13, in `ngt-sakura-airflow-multipod`.
+> - **The first install failed.** Its five pods landed on a node where NetApp's NFS doesn't mount, and never started.
+> - **The fix:** a pod on a `rubu` node mounted both volumes and wrote to them as the image's user, so `values.yaml` now
+>   keeps those pods there. A `helm upgrade` brought everything up.
+> - **The result:** the five pods spread over three `rubu` nodes, Postgres elsewhere, with no restarts.
+>   `basic_ecal_pedestals` PASSED, and Airflow is healthy through the Ingress.
+> - **The policy report:** only `forbid-cpu-limits` and `pvc-readwriteonce`, as step 3 expects.
+>
+> If a step differs, please correct this page.
 
 ## Before you start
 
@@ -57,40 +64,34 @@ kubectl -n $NS create secret docker-registry harbor-ngt-sakura --docker-server=h
 Keep it for as long as the volumes: Postgres keeps the password it was first set up with. Every member of the tenant's
 owner group can read it.
 
-## 2. Postgres, the volumes, the tools pod
+## 2. Install
 
 ```bash
-kubectl -n $NS apply -k airflow_automation/airflow_containers/daq-dev-multipod/extras/
-kubectl -n $NS get pvc    # Bound once a pod uses them: ngt-airflow-logs only from step 3 on
-```
-
-The tools pod stays `0/1 Ready` until step 3 has set up the fake data.
-
-## 3. Airflow
-
-```bash
-helm repo add apache-airflow https://airflow.apache.org          # once; from your machine, through the internet
+helm repo add apache-airflow https://airflow.apache.org                                 # once
+helm dependency build airflow_automation/airflow_containers/multipod-helm               # Airflow's chart into charts/
 helm plugin install airflow_automation/airflow_containers/multipod-helm/post-renderer   # once per machine
-helm install ngt apache-airflow/airflow --version 1.22.0 -n $NS \
-  -f airflow_automation/airflow_containers/multipod-helm/values.yaml \
+helm install ngt airflow_automation/airflow_containers/multipod-helm -n $NS \
   -f airflow_automation/airflow_containers/daq-dev-multipod/values.yaml \
   --post-renderer ngt-airflow-patches --wait --timeout 15m
-kubectl -n $NS get pods   # six, all 1/1 Running
+kubectl -n $NS get pods -o wide   # six, all 1/1 Running; all but Postgres on d3vsrv-* nodes
+kubectl -n $NS get pvc            # three, all Bound
 ```
 
-`helm` goes through the tunnel like `kubectl`, from the same kubeconfig. Only fetching the chart goes to the internet.
+`helm` goes through the tunnel like `kubectl`, from the same kubeconfig. Only `repo add` and `dependency build` go to the
+internet, for Airflow's chart.
 
-## 4. Check the cluster's policy report
+## 3. Check the cluster's policy report
 
 ```bash
 kubectl -n $NS get policyreport
 ```
 
 Expect `forbid-cpu-limits` as a warning on every workload, as for the one-pod (see its
-[step 5](../daq-dev/README.md#5-check-the-clusters-policy-report)), and possibly `block-large-images` errors. Anything
-else is new, and worth fixing here. The `emptyDir` failure the one-pod has doesn't apply: its data is on volumes.
+[step 5](../daq-dev/README.md#5-check-the-clusters-policy-report)), and possibly `block-large-images` errors. Also expect
+`pvc-readwriteonce` on the two NFS claims, which are `ReadWriteMany` on purpose. Anything else is new, and worth fixing
+here. The `emptyDir` failure the one-pod has doesn't apply: its data is on volumes.
 
-## 5. The UI, a scenario
+## 4. The UI, a scenario
 
 ```bash
 kubectl -n $NS get secret ngt-airflow -o jsonpath='{.data.admin-password}' | base64 -d; echo
@@ -102,9 +103,9 @@ from a browser set up as in the one-pod page's [step 6](../daq-dev/README.md#6-o
 `kubectl -n $NS port-forward svc/ngt-api-server 8099:8080`, at `http://localhost:8099`. The login is `admin` with that
 password.
 
-## 6. Reset, upgrade, remove
+## 5. Reset, upgrade, remove
 
-As in the [generic page's step 6](../README.md#6-reset-upgrade-remove), with `-n $NS`, and step 3's `helm` arguments for
+As in the [generic page's step 5](../README.md#5-reset-upgrade-remove), with `-n $NS`, and step 2's `helm` arguments for
 an upgrade. The demo's resets stop Airflow's components around them:
 
 ```bash
@@ -114,8 +115,9 @@ kubectl -n $NS exec deploy/ngt-airflow-tools -- airflow_demo.sh reset-watch
 kubectl -n $NS scale deploy -l tier=airflow --replicas=1
 ```
 
-`helm uninstall ngt -n $NS` keeps the history in Postgres and the volumes. `kubectl delete namespace $NS` removes
-everything: Longhorn's and NetApp's classes here delete a volume with its claim.
+`helm uninstall ngt -n $NS` removes the pods but keeps the three volumes, and with them the history. A later
+`helm install ngt` in the same namespace takes them back. `kubectl delete namespace $NS` removes everything: Longhorn's
+and NetApp's classes here delete a volume with its claim.
 
 **A second instance:** another namespace, then the commands above with `NS` set to it. It gets its own database, data,
 login and host, e.g. `https://ngt-sakura-airflow-demo2.daq-dev.cms.cern.ch`.
@@ -124,23 +126,31 @@ login and host, e.g. `https://ngt-sakura-airflow-demo2.daq-dev.cms.cern.ch`.
 
 | What you see | Likely cause | What to do |
 |---|---|---|
-| The scheduler's `setup` or the triggerer fails with `Permission denied` under `/ngt-data` | The NFS volume isn't writable for the image's user (UID 50000, GID 0) | `kubectl -n $NS logs deploy/ngt-scheduler -c setup`; ask the sysadmins about the class's export permissions. Meanwhile the data and logs can go on `longhorn`, with all the pods on one node (see below) |
-| A PVC `Pending` beyond step 3 | Quota, or the class can't make the volume | `kubectl -n $NS describe pvc`; `kubectl describe resourcequota` |
+| Pods stuck in `ContainerCreating`, events `FailedMount ... error mounting NFS volume ... exit status 32` | The pod is on a node where NetApp's NFS doesn't mount, as on the five `10.176.152.x` ones on 2026-11-13 | `kubectl -n $NS get pods -o wide`: `values.yaml` keeps them on `rubu` nodes. After a failed install, `helm upgrade` with step 2's arguments: the volumes stay. If `rubu` nodes fail too, ask the sysadmins, or see below |
+| A PVC `Pending` after step 2 | Quota, or the class can't make the volume | `kubectl -n $NS describe pvc`; `kubectl describe resourcequota` |
 | Pods `CreateContainerConfigError` | No Secret `ngt-airflow` in this namespace | Step 1 |
-| `Error: plugin "ngt-airflow-patches" not found` | The post-renderer isn't installed on this machine | Step 3's `helm plugin install` |
-| `helm repo add` times out | The machine has no internet: the chart comes from airflow.apache.org | Run Helm where there is, still through the tunnel |
+| `found in Chart.yaml, but missing in charts/ directory: airflow` | Airflow's chart isn't downloaded yet | Step 2's `helm dependency build` |
+| `Error: plugin "ngt-airflow-patches" not found` | The post-renderer isn't installed on this machine | Step 2's `helm plugin install` |
+| `helm repo add` or `dependency build` times out | The machine has no internet: Airflow's chart comes from airflow.apache.org | Run Helm where there is, still through the tunnel |
 | Two instances, one UI | Two namespaces can't share a host, and here they never do | `kubectl get ingress -A` |
 | Anything about the tunnel, kubeconfig, Harbor or the CA | As for the one-pod | [Its table](../daq-dev/README.md#if-something-goes-wrong) |
 
-If NetApp's NFS doesn't work out, the shared volumes can be Longhorn's too. Its volumes are `ReadWriteOnce`, so the
-scheduler, triggerer, API server and tools pods would all have to run on one node. That's still persistent, but they no
-longer spread over the cluster.
+If NetApp's NFS stops working out, the shared volumes can be Longhorn's too. Its volumes are `ReadWriteOnce`, so the five
+pods would then all have to run on one node, kept together by a pod affinity. That's still persistent, but they no
+longer spread over the cluster. A volume can't change class: that takes `helm uninstall ngt`, deleting the two NFS
+claims, and `helm install`.
 
 ## What's different from other clusters
 
 - **The storage, as read from the cluster on 2026-11-13.**
   - `longhorn`: 3 replicas, expandable.
-  - `trident-csi-nfs-dedicated`: NetApp `ontap-nas`, expandable. It makes a volume only once a pod uses it.
+  - `trident-csi-nfs-dedicated`: NetApp `ontap-nas`, expandable. It makes a volume only once a pod uses it. Its volumes
+    mount as NFS 4.2 with `sec=null`, and their roots are open to all (`0777`), so the image's user writes them.
+  - NetApp's NFS mounts on the cluster's original nodes (`d3vsrv-*`, on `10.191.0.x`). It doesn't on the five added in
+    October (`srv-c2f41-*`, `srv-c2f42-*`, on `10.176.152.x`): mounts there fail with `exit status 32`. Hence the
+    `nodeSelector` on `rubu`, which 24 of the original nodes carry. They're also where CMSSW is installed.
+  - Its description says it "should be used only by critical applications", as NetApp's limits are shared by everyone.
+    The CMS policy `pvc-readwriteonce` reports every `ReadWriteMany` claim. Two 2Gi volumes are a small use.
   - Both use `reclaimPolicy: Delete`.
   - The tenant's quotas: 200Gi of `longhorn` and 50Gi of NFS, at most 30Gi per NFS volume. This deployment asks for 5Gi
     and 4Gi.
