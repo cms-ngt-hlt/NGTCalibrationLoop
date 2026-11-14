@@ -26,6 +26,9 @@ from . import config, eos, lineage, oms, shell
 
 MINIMUM_LS_PER_BATCH = 1
 MAXIMUM_LS_PER_JOB = 1
+# What Step 2's cmsRun runs with unless the calibration says (step_2_config.nThreads and nStreams).
+DEFAULT_N_THREADS = 8
+DEFAULT_N_STREAMS = 8
 
 # How long to keep latching onto and waiting on a run before giving up on it, whatever its file counts
 # (_still_have_time). Overridable per calibration (step_2_config.maxLatchTimeHours): scenario-player/seed.py's setup
@@ -196,6 +199,8 @@ def prepare_express_job(ctx: RunContext, ls_to_process) -> Optional[JobSpec]:
     max_ls = max(ls_numbers, default=None)
     step_args = ctx.calib_config["step_2_config"]
     output_affix = step_args["output_filename_affix"]
+    n_threads = step_args.get("nThreads", DEFAULT_N_THREADS)
+    n_streams = step_args.get("nStreams", DEFAULT_N_STREAMS)
 
     # A hash of the inputs, not random, as step3.py's and step4.py's job directories: a retry rewrites the same script
     # rather than leaving the last one's behind.
@@ -238,7 +243,7 @@ cmsDriver.py expressStep2 --conditions {global_tag} \\
         f.write(
             f"""--scenario {step_args["scenario"]} \\
 --era {step_args["era"]} \\
---nThreads 8 --nStreams 8 -n -1 \\
+--nThreads {n_threads} --nStreams {n_streams} -n {step_args.get("max_events", -1)} \\
 --filein {filein_paths} --fileout file:{temp_output_filename} --no_exec \\
 --python_filename {python_filename}
 
