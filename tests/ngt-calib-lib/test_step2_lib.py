@@ -174,23 +174,25 @@ def test_new_run_available_oms_outage_propagates(isolated_env):
         step2.find_new_run(CALIBRATION)
 
 
-def test_daq_is_running_returns_false_on_oms_outage(isolated_env):
-    run_number = _latch_and_get_run_number(398600)
-    omsapi.set_failure(True)
-    is_running, _last_ls = oms.daq_is_running(run_number)
-    assert is_running is False
+def test_run_status_of_a_running_and_an_ended_run():
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    omsapi.configure_runs(
+        [
+            make_run(398600, start_time=now - timedelta(hours=1), last_ls=42),
+            make_run(398601, start_time=now - timedelta(hours=2), end_time=now, last_ls=100),
+        ]
+    )
+    assert oms.run_status(398600) == oms.RunStatus(running=True, last_ls=42, end_time=None)
+    assert oms.run_status(398601) == oms.RunStatus(running=False, last_ls=100, end_time=now)
 
 
-def test_last_ls_run_number_returns_zero_on_oms_outage():
-    omsapi.set_failure(True)
-    assert oms.last_ls_run_number(398600) == 0
-
-
-def test_last_ls_run_number_returns_zero_when_run_not_found():
-    """OMS responding successfully but with zero matching runs must not crash
-    on an unguarded response["data"][0] -- it should behave like an outage."""
+def test_run_status_is_unknown_on_an_oms_outage_or_a_run_oms_doesnt_know():
+    """OMS answering with no matching run must not crash on an unguarded response["data"][0]: like an outage, the
+    run counts as ended, at LS 0."""
     omsapi.configure_runs([make_run(111111, start_time=datetime.now(timezone.utc))])
-    assert oms.last_ls_run_number(398600) == 0
+    assert oms.run_status(398600) == oms.UNKNOWN_RUN
+    omsapi.set_failure(True)
+    assert oms.run_status(111111) == oms.UNKNOWN_RUN
 
 
 # --- oms.run_end_time (used by airflow_automation/airflow_dags/triggers.py's watcher triggers, not
@@ -322,6 +324,19 @@ def test_max_latch_time_hours_is_configurable_per_calibration(isolated_env, fake
     ctx.run_start_time = now - timedelta(minutes=1)
     decision = step2.check_ls_for_processing(ctx)
     assert decision.action == "final"
+
+
+def test_a_check_with_nothing_to_process_asks_oms_once_and_says_when_the_run_ended(isolated_env, fake_eos, monkeypatch):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    omsapi.configure_runs([make_run(398600, start_time=now - timedelta(hours=1), end_time=now, last_ls=100)])
+    ctx = step2.build_run_context(CALIBRATION, step2.find_new_run(CALIBRATION))
+    queries = []
+    query = omsapi.OMSAPI.query
+    monkeypatch.setattr(omsapi.OMSAPI, "query", lambda self, entity: queries.append(entity) or query(self, entity))
+
+    decision = step2.check_ls_for_processing(ctx)  # no files yet, of OMS's 100 LS
+
+    assert (decision.action, decision.run_end_time, queries) == ("wait", now, ["runs"])
 
 
 def test_run_ended_and_files_caught_up_forces_final(isolated_env, fake_eos):

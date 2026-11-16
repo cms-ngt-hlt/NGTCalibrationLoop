@@ -147,5 +147,4 @@ def test_inject_fault_run_scoping(inject_fault):
 
 def test_inject_fault_oms_delegates_to_set_failure(inject_fault):
     inject_fault({"target": "oms", "mode": "timeout", "run": 398600})
-    is_running, _last_ls = oms.daq_is_running(398600)
-    assert is_running is False
+    assert oms.run_status(398600).running is False

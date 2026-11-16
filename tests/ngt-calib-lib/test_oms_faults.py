@@ -1,13 +1,13 @@
 """Tests for the richer tests/stubs/omsapi set_failure() modes: which of
-oms.py's four functions propagate a given fault type vs. swallow it into
-their documented safe fallback, times/run scoping, backward compatibility
-with the original bool form, and the file-based (live-player) fault path.
+oms.py's functions propagate a given fault type vs. swallow it into their
+documented safe fallback, times/run scoping, backward compatibility with the
+original bool form, and the file-based (live-player) fault path.
 
 oms.py's asymmetry (only find_new_run's raise_for_status()/json() path is
 defensively wrapped, and only against JSONDecodeError specifically) is
 already documented by test_step2_lib.py's test_new_run_available_oms_outage_
 propagates; these tests extend that documentation across all 4 fault modes
-and all 4 oms.py functions using real requests exception types instead of a
+and all of oms.py's queries using real requests exception types instead of a
 generic RuntimeError.
 """
 import json
@@ -76,7 +76,7 @@ def test_find_new_run_returns_none_on_malformed_json(isolated_env):
 def test_run_scoped_fault_never_matches_find_new_run(isolated_env):
     """find_new_run's own query never filters on run_number (it's searching
     FOR a run, not checking a known one) -- a run-scoped fault can only ever
-    match daq_is_running/last_ls_run_number/run_end_time, never this."""
+    match run_status/run_end_time, never this."""
     now = datetime.now(timezone.utc)
     omsapi.configure_runs([make_run(398600, start_time=now - timedelta(hours=1), end_time=None)])
     omsapi.set_failure("connection_error", run=398600)
@@ -94,19 +94,13 @@ def test_bool_true_fails_every_call_with_no_countdown(isolated_env):
             step2.find_new_run(CALIBRATION)
 
 
-# --- daq_is_running / last_ls_run_number / run_end_time: broad except Exception -----
+# --- run_status / run_end_time: broad except Exception -----------------------------
 
 
 @pytest.mark.parametrize("mode", ["connection_error", "timeout", "malformed_json"])
-def test_daq_is_running_swallows_and_falls_back(mode):
+def test_run_status_swallows_and_falls_back(mode):
     omsapi.set_failure(mode)
-    assert oms.daq_is_running(398600) == (False, None)
-
-
-@pytest.mark.parametrize("mode", ["connection_error", "timeout", "malformed_json"])
-def test_last_ls_run_number_swallows_and_falls_back(mode):
-    omsapi.set_failure(mode)
-    assert oms.last_ls_run_number(398600) == 0
+    assert oms.run_status(398600) == oms.UNKNOWN_RUN
 
 
 @pytest.mark.parametrize("mode", ["connection_error", "timeout", "malformed_json"])
@@ -115,24 +109,16 @@ def test_run_end_time_swallows_and_falls_back(mode):
     assert oms.run_end_time(398600) is None
 
 
-def test_http_error_does_not_affect_daq_is_running():
-    """Documents the status-code-blindness gap: daq_is_running only calls
+def test_http_error_does_not_affect_run_status():
+    """Documents the status-code-blindness gap: run_status only calls
     .data().json(), never .raise_for_status() -- an http_error-mode fault
     (which only manifests via raise_for_status()) has no effect here at all,
     so this asserts the call succeeds normally despite the armed fault."""
     now = datetime.now(timezone.utc)
-    omsapi.configure_runs([make_run(398600, start_time=now - timedelta(hours=1), end_time=None)])
+    omsapi.configure_runs([make_run(398600, start_time=now - timedelta(hours=1), end_time=None, last_ls=42)])
     omsapi.set_failure("http_error", status=503, run=398600)
 
-    is_running, _last_ls = oms.daq_is_running(398600)
-    assert is_running is True
-
-
-def test_http_error_does_not_affect_last_ls_run_number():
-    omsapi.configure_runs([make_run(398600, start_time=datetime.now(timezone.utc), last_ls=42)])
-    omsapi.set_failure("http_error", status=500, run=398600)
-
-    assert oms.last_ls_run_number(398600) == 42
+    assert oms.run_status(398600) == oms.RunStatus(running=True, last_ls=42, end_time=None)
 
 
 # --- times / run scoping -------------------------------------------------------------
@@ -143,18 +129,17 @@ def test_times_self_clears_after_n_calls():
     omsapi.configure_runs([make_run(398600, start_time=now - timedelta(hours=1), end_time=None)])
     omsapi.set_failure("connection_error", times=2)
 
-    assert oms.daq_is_running(398600) == (False, None)  # 1st: fault fires
-    assert oms.daq_is_running(398600) == (False, None)  # 2nd: fault fires
-    # 3rd: fault exhausted -- is_running=True can only come from the real,
+    assert oms.run_status(398600) == oms.UNKNOWN_RUN  # 1st: fault fires
+    assert oms.run_status(398600) == oms.UNKNOWN_RUN  # 2nd: fault fires
+    # 3rd: fault exhausted -- running=True can only come from the real,
     # non-exception path (the swallow fallback is always False).
-    is_running, _last_ls = oms.daq_is_running(398600)
-    assert is_running is True
+    assert oms.run_status(398600).running is True
 
 
 def test_unlimited_times_never_clears():
     omsapi.set_failure("connection_error", times=None)
     for _ in range(4):
-        assert oms.daq_is_running(398600) == (False, None)
+        assert oms.run_status(398600) == oms.UNKNOWN_RUN
 
 
 def test_run_scoping_only_affects_the_matching_run_number():
@@ -167,11 +152,8 @@ def test_run_scoping_only_affects_the_matching_run_number():
     )
     omsapi.set_failure("connection_error", run=398600)
 
-    is_running, _ = oms.daq_is_running(398601)  # different run: unaffected
-    assert is_running is True
-
-    is_running, _ = oms.daq_is_running(398600)  # scoped run: fault fires
-    assert is_running is False
+    assert oms.run_status(398601).running is True  # different run: unaffected
+    assert oms.run_status(398600).running is False  # scoped run: fault fires
 
 
 # --- file-based fault path (the live scenario-player's cross-process route) ----------
@@ -186,7 +168,6 @@ def test_file_based_fault_is_consumed_like_the_in_memory_one(monkeypatch, tmp_pa
     )
     monkeypatch.setenv("NGT_FAULTS_DIR", str(tmp_path))
 
-    is_running, _ = oms.daq_is_running(398600)
-    assert is_running is False
+    assert oms.run_status(398600).running is False
 
     assert json.loads(faults_file.read_text(encoding="utf-8")) == []  # single-shot: consumed and removed

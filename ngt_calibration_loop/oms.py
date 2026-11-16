@@ -1,9 +1,10 @@
 """OMS REST API queries used to latch onto and monitor LHC runs.
 
 Ported from NGTLoopStep2.py's NewRunAvailable/DAQIsRunning/LastLSRunNumber
-methods as stateless functions. Uses the same `omsapi` import as before, so
-tests still substitute tests/stubs/omsapi and production still uses the real
-oms-api-client copied in next to these scripts (see README.md).
+methods as stateless functions, the last two as one query (run_status). Uses
+the same `omsapi` import as before, so tests still substitute tests/stubs/omsapi
+and production still uses the real oms-api-client copied in next to these
+scripts (see README.md).
 
 `omsapi` and `requests` are imported where OMS is queried, not when this module
 is: step2 imports it, and a step that never asks OMS anything (Step 2's job, run
@@ -33,64 +34,41 @@ class LatchedRun:
     last_ls: Optional[int]  # None early in a run
 
 
-def last_ls_run_number(run_number):
-    """Query OMS for the last lumisection number of a given run.
+@dataclass(frozen=True)
+class RunStatus:
+    running: bool
+    last_ls: int
+    end_time: Optional[datetime]
 
-    Returns 0 if the OMS query fails.
-    """
+
+# What run_status says when OMS can't be asked, or doesn't know the run: what the original loop assumed.
+UNKNOWN_RUN = RunStatus(running=False, last_ls=0, end_time=None)
+
+
+def run_status(run_number):
+    """What OMS says about one run, in one query: whether it's still running, its last lumisection, and when it
+    ended. UNKNOWN_RUN, ended at LS 0, if OMS can't be asked or doesn't know the run."""
     omsapi = _client()
     q = omsapi.query("runs")
     q.filter("run_number", run_number)
     try:
         response = q.data().json()
     except Exception as e:
-        logging.warning(f"OMS query for run {run_number} failed: {e}. Returning LS 0.")
-        return 0
+        logging.warning(f"OMS query for run {run_number} failed: {e}. Assuming it ended, at LS 0.")
+        return UNKNOWN_RUN
     if not response.get("data"):
-        logging.warning(f"OMS returned no data for run {run_number}. Returning LS 0.")
-        return 0
-    run_info = response["data"][0]["attributes"]
-    last_ls = run_info.get("last_lumisection_number")
+        logging.warning(f"OMS has no run {run_number}. Assuming it ended, at LS 0.")
+        return UNKNOWN_RUN
 
-    if last_ls is None:
-        logging.warning(
-            f"OMS returned null for last_lumisection_numer in run {run_number}. Returning LS = 0."
-        )
-        return 0
-
-    return int(last_ls)
-
-
-def daq_is_running(run_number):
-    """Query OMS to determine whether the given run is still active.
-
-    Returns a (is_running, last_ls) tuple. is_running is False (rather than
-    raising) if the run can't be found or OMS is unreachable.
-    """
-    logging.info("Checking our run status via OMS...")
-    omsapi = _client()
-
-    logging.info(f"Checking status of *our* latched run: {run_number}")
-
-    try:
-        q_our_run = omsapi.query("runs")
-        q_our_run.filter("run_number", run_number)
-        response_our_run = q_our_run.data().json()
-    except Exception as e:
-        logging.error(f"Error querying OMS API: {e}")
-        return False, None
-
-    if "data" not in response_our_run or not response_our_run["data"]:
-        logging.warning(f"Could not find info for *our* run {run_number}. Assuming it ended.")
-        return False, None
-
-    our_run_info = response_our_run["data"][0]["attributes"]
-    last_ls = our_run_info.get("last_lumisection_number")
-    is_running = our_run_info.get("end_time") is None
-
-    logging.info(f"Our run {run_number}: Last LS is {last_ls}. Running: {is_running}")
-
-    return is_running, last_ls
+    attributes = response["data"][0]["attributes"]
+    end_time = attributes.get("end_time")
+    status = RunStatus(
+        running=end_time is None,
+        last_ls=int(attributes.get("last_lumisection_number") or 0),
+        end_time=datetime.fromisoformat(end_time.replace("Z", "+00:00")) if end_time else None,
+    )
+    logging.info(f"Run {run_number} in OMS: {status}")
+    return status
 
 
 def run_end_time(run_number):

@@ -58,6 +58,7 @@ class CycleDecision:
     action: str  # "batch" | "final" | "wait"
     ls_to_process: set
     still_have_time: bool
+    run_end_time: Optional[datetime] = None  # OMS's, if the decision asked it: every "wait" has
 
 
 @dataclass
@@ -146,15 +147,12 @@ def _still_have_time(run_start_time, max_latch_time_hours):
     return delta.total_seconds() < (max_latch_time_hours * 60 * 60)
 
 
-def _run_has_ended_and_files_are_ready(run_number, run_start_time, max_latch_time_hours, available):
-    is_running, _last_ls = oms.daq_is_running(run_number)
-    if is_running:
+def _run_has_ended_and_files_are_ready(status, available):
+    """OMS has the run ended, and the files available reach its last lumisection, give or take 4%."""
+    if status.running:
         return False
-    if not _still_have_time(run_start_time, max_latch_time_hours):
-        return True  # time's up -> treat as caught up regardless of file counts
-    last_ls_oms = oms.last_ls_run_number(run_number)
     last_ls_available = max((ls for lumisections in available.values() for ls in lumisections), default=0)
-    return abs(int(last_ls_oms) - int(last_ls_available)) <= int(last_ls_oms * 0.04)
+    return abs(status.last_ls - last_ls_available) <= int(status.last_ls * 0.04)
 
 
 def load_already_processed(working_dir):
@@ -169,7 +167,8 @@ def check_ls_for_processing(ctx: RunContext):
     batch, or keep waiting. Mirrors CheckLSForProcessing + the
     ContinueAfterCheckLS transition conditions (WeStillHaveTime,
     ThereAreLSWaiting/ThereAreEnoughLS, RunHasEndedAndFilesAreReady), in the
-    same precedence order as the original transition list."""
+    same precedence order as the original transition list. Only the last asks
+    OMS about the run, once, and the decision says when OMS has it ending."""
     already_processed = load_already_processed(ctx.working_dir)
     available = eos.available_files(ctx.path_where_files_appear)
     ls_to_process = set(available) - already_processed
@@ -183,10 +182,11 @@ def check_ls_for_processing(ctx: RunContext):
     if ls_to_process and enough_ls:
         return CycleDecision(action="batch", ls_to_process=ls_to_process, still_have_time=True)
 
-    if _run_has_ended_and_files_are_ready(ctx.run_number, ctx.run_start_time, ctx.max_latch_time_hours, available):
-        return CycleDecision(action="final", ls_to_process=ls_to_process, still_have_time=True)
-
-    return CycleDecision(action="wait", ls_to_process=ls_to_process, still_have_time=True)
+    status = oms.run_status(ctx.run_number)
+    action = "final" if _run_has_ended_and_files_are_ready(status, available) else "wait"
+    return CycleDecision(
+        action=action, ls_to_process=ls_to_process, still_have_time=True, run_end_time=status.end_time
+    )
 
 
 def prepare_express_job(ctx: RunContext, ls_to_process) -> Optional[JobSpec]:
