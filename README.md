@@ -426,7 +426,14 @@ Example executions:
 python3 scenario-player/scenario_player.py scenario-player/scenarios/basic_ecal_pedestals.yaml            # real-time
 python3 scenario-player/scenario_player.py scenario-player/scenarios/concurrent_multi_calibration.yaml --speed 5
 python3 scenario-player/scenario_player.py scenario-player/scenarios/basic_ecal_pedestals.yaml --interactive --monitor
+python3 scenario-player/scenario_player.py scenario-player/scenarios/basic_ecal_pedestals.yaml --auto-numbering
 ```
+
+A run this `$NGT_DEV_HOME` has seen isn't latched again, so playing a scenario a second time
+plays nothing, until a reset. `--auto-numbering` plays it as new runs instead: its runs get the
+next numbers after the highest seen here (in the fake OMS, or as a run directory under `data/`),
+in order and with their spacing, and its faults and expected payloads follow. In a fresh
+`$NGT_DEV_HOME` it plays the scenario's own numbers.
 
 `./scenario-player/live_demo.sh play <scenario.yaml> [options]` is the same thing with the
 venv activated, the scratch environment set up and the scenario's loops started for you --

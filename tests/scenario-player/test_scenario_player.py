@@ -596,6 +596,72 @@ def test_main_checks_only_the_uploads_made_during_this_play(monkeypatch, tmp_pat
     assert scenario_player.main() == scenario_player.EXIT_OK
 
 
+def _two_runs_with_a_fault_and_expectations():
+    return {
+        "runs": [
+            {"calibrations": ["EcalPedestals"], "run": 700501, "lumisections": [{"ls": 1}], "end_after": 10},
+            {"calibrations": ["EcalPedestals"], "run": 700503, "start_offset": 20, "lumisections": [{"ls": 1}]},
+        ],
+        "faults": [
+            {"target": "oms", "mode": "connection_error", "run": 700503, "at": 25},
+            {"target": "oms", "mode": "timeout", "at": 30},  # not scoped to a run
+        ],
+        "expect": {"payloads": [{"calibration": "EcalPedestals", "run": 700501, "lumisections": [1]}]},
+    }
+
+
+def test_auto_numbering_renumbers_the_runs_their_faults_and_their_payloads_after_the_last_run():
+    scenario = _two_runs_with_a_fault_and_expectations()
+
+    renumbered, mapping = scenario_player.renumber_runs(scenario, after=398610)
+
+    assert mapping == {700501: 398611, 700503: 398613}  # in order, the spacing kept
+    assert [spec["run"] for spec in renumbered["runs"]] == [398611, 398613]
+    assert [fault.get("run") for fault in renumbered["faults"]] == [398613, None]
+    assert renumbered["expect"]["payloads"][0]["run"] == 398611
+    assert scenario == _two_runs_with_a_fault_and_expectations(), "the scenario as read is left alone"
+    assert {e.run for e in scenario_player.build_timeline(renumbered) if e.kind != "fault"} == {398611, 398613}
+
+
+def test_auto_numbering_keeps_the_scenarios_numbers_where_nothing_was_played():
+    scenario = _two_runs_with_a_fault_and_expectations()
+    assert scenario_player.renumber_runs(scenario, after=None) == (scenario, {})
+
+
+def test_auto_numbering_refuses_a_run_number_the_fakes_cant_read():
+    with pytest.raises(ValueError, match="six digits"):
+        scenario_player.renumber_runs(_two_runs_with_a_fault_and_expectations(), after=999998)
+
+
+def test_the_last_run_is_the_highest_in_the_fake_oms_or_made_into_a_directory(monkeypatch, tmp_path):
+    seed = scenario_player.seed
+    monkeypatch.setattr(seed, "NGT_DEV_HOME", tmp_path)
+    monkeypatch.setattr(seed, "OMS_RUNS_FILE", tmp_path / "oms_runs.json")
+    assert seed.last_run() is None
+
+    seed._save_runs([{"run_number": 398600}, {"run_number": 398602}])
+    (tmp_path / "data" / "EcalPedestals" / "run398605").mkdir(parents=True)
+    (tmp_path / "data" / "EcalPedestals" / "runEnd.log").touch()  # not a run directory
+
+    assert seed.last_run() == 398605
+
+
+def test_main_with_auto_numbering_plays_after_the_last_run(monkeypatch, capsys, tmp_path):
+    seed = scenario_player.seed
+    monkeypatch.setattr(seed, "NGT_DEV_HOME", tmp_path)
+    monkeypatch.setattr(seed, "OMS_RUNS_FILE", tmp_path / "oms_runs.json")
+    seed._save_runs([{"run_number": 700503}])  # the scenario's, played once already
+    scenario = _write_scenario(tmp_path, _two_runs_with_a_fault_and_expectations())
+    monkeypatch.setattr(sys, "argv", ["scenario_player.py", str(scenario), "--dry-run", "--auto-numbering"])
+
+    assert scenario_player.main() is None
+
+    out = capsys.readouterr().out
+    assert "run(s) 700501, 700503 play as 700504, 700506, after run 700503" in out
+    assert "seed-run --calibration EcalPedestals --run 700504" in out
+    assert "EcalPedestals/run700504" in out  # the expectations, renumbered
+
+
 def test_main_without_ngt_dev_home_looks_for_the_ledger_where_seed_py_keeps_its_state(monkeypatch, tmp_path):
     monkeypatch.delenv("NGT_DEV_HOME")
     monkeypatch.setattr(scenario_player.seed, "NGT_DEV_HOME", tmp_path / "seed-default")

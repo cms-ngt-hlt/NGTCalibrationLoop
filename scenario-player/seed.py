@@ -58,6 +58,14 @@ def _save_runs(runs):
     OMS_RUNS_FILE.write_text(json.dumps(runs, indent=2), encoding="utf-8")
 
 
+def last_run():
+    """The highest run number this $NGT_DEV_HOME has seen, in the fake OMS or as a run directory a loop made under
+    data/: what scenario_player.py --auto-numbering plays after. None in a fresh one."""
+    runs = {int(run["run_number"]) for run in _load_runs()}
+    runs |= {int(path.name[3:]) for path in (NGT_DEV_HOME / "data").glob("*/run*") if path.name[3:].isdigit()}
+    return max(runs, default=None)
+
+
 def _eos_dir(calibration):
     calib_yaml = yaml.safe_load((CALIB_YAML_DIR / f"{calibration}.yaml").read_text(encoding="utf-8"))
     return Path(calib_yaml["file_in_path"])

@@ -72,6 +72,7 @@ scenario-player/fake_conddb.py -- it has no orchestration-engine import at all.
 """
 # see def parse_args below to see available commands
 import argparse
+import copy
 import itertools
 import os
 import sys
@@ -115,6 +116,13 @@ def parse_args():
     )
     parser.add_argument(
         "--no-validate", action="store_true", help="play the scenario but ignore its expect: block"
+    )
+    parser.add_argument(
+        "--auto-numbering",
+        action="store_true",
+        help="play the scenario's runs as the next run numbers, after the highest this $NGT_DEV_HOME has seen "
+             "(keeping their order and spacing), instead of the numbers in the file -- with its faults and expected "
+             "payloads renumbered alike. The same scenario then plays again without a reset",
     )
     parser.add_argument(
         "--interactive",
@@ -303,6 +311,34 @@ def calibration_config_of(scenario):
     if unknown:
         raise ValueError(f"calibration_config: unknown calibration(s) {unknown}; valid: {list(seed.CALIBRATIONS)}")
     return overrides
+
+
+def renumber_runs(scenario, after):
+    """--auto-numbering: the scenario with its runs renumbered to follow run `after`, in order and keeping their
+    spacing -- in `runs:`, in the `faults:` scoped to a run, and in `expect:`'s payloads -- and {old: new}. Left as it
+    is when `after` is None, a fresh $NGT_DEV_HOME."""
+    runs = scenario.get("runs") if isinstance(scenario, dict) else None
+    numbers = sorted({int(spec["run"]) for spec in runs or []})
+    if after is None or not numbers:
+        return scenario, {}
+    offset = after + 1 - numbers[0]
+    if len(str(numbers[-1] + offset)) != 6:
+        raise ValueError(
+            f"--auto-numbering: run {numbers[-1] + offset} wouldn't have the six digits the fake edmFileUtil reads; "
+            "a reset starts the numbering again"
+        )
+
+    renumbered = copy.deepcopy(scenario)
+    expect = renumbered.get("expect")
+    entries = [
+        *renumbered["runs"],
+        *(renumbered.get("faults") or []),
+        *((expect.get("payloads") or []) if isinstance(expect, dict) else []),
+    ]
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("run") is not None:
+            entry["run"] = int(entry["run"]) + offset
+    return renumbered, {number: number + offset for number in numbers}
 
 
 def build_timeline(scenario):
@@ -541,7 +577,11 @@ def main():
     scenario = _load_scenario(args.scenario)
 
     # A malformed scenario exits 2, without a traceback; expectations that didn't hold exit 1.
+    renumbered = None
     try:
+        if args.auto_numbering and not args.only_list_calibrations:
+            last = seed.last_run()
+            scenario, renumbered = renumber_runs(scenario, last)
         events = build_timeline(scenario)
         calibration_config = calibration_config_of(scenario)
         dependencies = dependencies_of(scenario)
@@ -571,6 +611,14 @@ def main():
     if not events:
         _emit("(scenario has no runs -- nothing to play)")
         return None
+
+    if renumbered:
+        _emit(
+            f"--auto-numbering: run(s) {', '.join(map(str, renumbered))} play as "
+            f"{', '.join(map(str, renumbered.values()))}, after run {last}, the highest this $NGT_DEV_HOME has seen"
+        )
+    elif renumbered is not None:
+        _emit("--auto-numbering: nothing played in this $NGT_DEV_HOME yet, so the scenario's own run numbers")
 
     if args.dry_run:
         show_timeline(events)
