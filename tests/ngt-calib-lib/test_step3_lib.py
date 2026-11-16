@@ -123,7 +123,7 @@ def test_prepare_and_launch_alcaprompt_job_full_cycle(isolated_env, job_runner):
     job_spec = step3.prepare_alca_prompt_job(ctx, decision.files_to_process)
     assert job_spec is not None
     assert job_spec.job_dir.parent == run_dir
-    assert job_spec.job_dir.name.startswith("alcaPromptJob_")
+    assert job_spec.job_dir.name.startswith("alcaPromptJob_run398600_")
     script = (job_spec.job_dir / "ALCAOUTPUT.sh").read_text(encoding="utf-8")
     assert "cmsDriver.py expressStep3" in script
     assert "ALCA:PromptCalibProdEcalPedestals" in script

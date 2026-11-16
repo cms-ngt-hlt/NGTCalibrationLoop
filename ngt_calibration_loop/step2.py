@@ -217,8 +217,8 @@ def prepare_express_job(ctx: RunContext, ls_to_process) -> Optional[JobSpec]:
     temp_affix = hashlib.sha1(
         "|".join(str(p) for p in sorted(express_ls, key=str)).encode("utf-8")
     ).hexdigest()[:10]
-    temp_script_name = "cmsDriver_" + temp_affix + ".sh"
     affix = f"LS{min_ls:04d}To{max_ls:04d}"
+    temp_script_name = f"cmsDriver_run{ctx.run_number}_{affix}_{temp_affix}.sh"
     log_filename = f"run{ctx.run_number}_{affix}_step2.log"
     temp_output_filename = "output_" + temp_affix + ".root"
     output_filename = f"run{ctx.run_number}_{affix}{output_affix}.root"

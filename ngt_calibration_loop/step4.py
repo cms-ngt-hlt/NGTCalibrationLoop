@@ -21,7 +21,6 @@ The FSM's run-directory scan (`find_new_run`) is only needed by the original FSM
 and lives in original_fsm_only/step4.py.
 """
 
-import hashlib
 import json
 import logging
 import os
@@ -169,12 +168,6 @@ def check_files_for_processing(ctx: RunContext):
     return CycleDecision(action="final", files_to_process=files_to_process)
 
 
-def _job_dir_name(input_files):
-    key = "|".join(sorted(str(p) for p in input_files))
-    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
-    return f"harvestJob_{digest}"
-
-
 def prepare_harvesting_job(ctx: RunContext, files_to_process) -> Optional[JobSpec]:
     """Validate pending files still exist and, if any survive, write the
     upload metadata JSON and the HARVESTING.sh cmsDriver script (cmsRun
@@ -183,8 +176,9 @@ def prepare_harvesting_job(ctx: RunContext, files_to_process) -> Optional[JobSpe
     input_files = {f for f in files_to_process if Path(f).exists()}
     if not input_files:
         return None
+    lumisections = lineage.lumisections_of(input_files)
 
-    job_dir = Path(ctx.working_dir) / _job_dir_name(input_files)
+    job_dir = Path(ctx.working_dir) / lineage.job_dir_name("harvestJob", ctx.run_number, input_files, lumisections)
     job_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(job_dir, 0o777)
 
@@ -246,7 +240,6 @@ if [ -f "{metadata_filename}" ]; then echo "Metadata file exists!"; else echo "M
 """
         )
 
-    lumisections = lineage.lumisections_of(input_files)
     return JobSpec(
         job_dir=job_dir,
         script_name="HARVESTING.sh",

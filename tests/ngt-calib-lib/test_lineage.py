@@ -1,7 +1,17 @@
 """Tests for ngt_calibration_loop.lineage: an output's lumisections and inputs, beside it, and the union over a set of
-outputs, which is unknown as soon as one of them has none."""
+outputs, which is unknown as soon as one of them has none; the names of job directories."""
 
 from ngt_calibration_loop import lineage
+
+
+def test_a_job_directory_is_named_after_its_run_its_lumisections_and_a_hash_of_its_inputs(tmp_path):
+    inputs = [tmp_path / "b.root", tmp_path / "a.root"]
+    name = lineage.job_dir_name("harvestJob", 398601, inputs, {53, 51, 52})
+    digest = name.rsplit("_", 1)[1]
+
+    assert name == f"harvestJob_run398601_LS0051To0053_{digest}" and len(digest) == 10
+    assert lineage.job_dir_name("harvestJob", 398601, reversed(inputs), {51, 52, 53}) == name  # a retry's, in any order
+    assert lineage.job_dir_name("harvestJob", 398601, inputs, None) == f"harvestJob_run398601_{digest}"  # no lineage
 
 
 def test_an_outputs_lineage_lies_beside_it(tmp_path):

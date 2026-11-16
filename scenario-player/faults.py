@@ -214,7 +214,7 @@ def consume_fault(path, scope):
 def scope_from_cwd(cwd):
     """{calibration, run, step} of a job the loops run in `cwd`: Step 2 in <data>/<calibration>/run<N>/,
     Steps 3 and 4 one level deeper, in alcaPromptJob<NNN>/ and harvestJob<NNN>/ (ngt_calibration_loop's
-    hash their inputs instead: alcaPromptJob_<hash>/, harvestJob_<hash>/)."""
+    are named from their inputs instead: alcaPromptJob_run<N>_LS<first>To<last>_<hash>/, harvestJob_...)."""
     parts = str(cwd).replace("\\", "/").rstrip("/").split("/")
     i = next((i for i, part in enumerate(parts) if re.fullmatch(r"run\d+", part)), None)
     if i is None:

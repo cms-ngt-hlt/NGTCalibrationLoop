@@ -200,7 +200,7 @@ def test_prepare_writes_metadata_and_script(isolated_env, job_runner):
     job_spec = step4.prepare_harvesting_job(ctx, decision.files_to_process)
     assert job_spec is not None
     assert job_spec.job_dir.parent == run_dir
-    assert job_spec.job_dir.name.startswith("harvestJob_")
+    assert job_spec.job_dir.name.startswith("harvestJob_run398600_")
 
     metadata = json.loads((job_spec.job_dir / "NGTCalibEcalPedestals.txt").read_text(encoding="utf-8"))
     assert metadata["since"] == "398600"

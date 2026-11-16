@@ -2,17 +2,17 @@
 
 Stateless, same rationale as step2.py. One additional change beyond the
 incremental-processed-log pattern: ALCA job directories are named from a hash
-of their input file set instead of a monotonically incrementing in-memory
-counter (`self.alcaJobNumber`), because Airflow retries a failed task by
-re-executing the same callable -- a counter would mint a new (duplicate) job
-directory on every retry, where a content hash reproduces the same one.
+of their input file set (lineage.job_dir_name), instead of a monotonically
+incrementing in-memory counter (`self.alcaJobNumber`), because Airflow retries a
+failed task by re-executing the same callable -- a counter would mint a new
+(duplicate) job directory on every retry, where a content hash reproduces the
+same one.
 
 What only the original FSM needed -- scanning for un-latched run directories and
 the witness-file-driven batch/wait/final decision -- lives in
 original_fsm_only/step3.py; the DAGs hand each process task its run and files.
 """
 
-import hashlib
 import logging
 import os
 from dataclasses import dataclass
@@ -91,12 +91,6 @@ def build_run_context(calibration_name, run_number):
     )
 
 
-def _job_dir_name(input_files):
-    key = "|".join(sorted(str(p) for p in input_files))
-    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
-    return f"alcaPromptJob_{digest}"
-
-
 def prepare_alca_prompt_job(ctx: RunContext, files_to_process) -> Optional[JobSpec]:
     """Validate pending files still exist (a witness file can appear before its
     root file is fully flushed) and, if any survive, write the ALCAOUTPUT.sh
@@ -105,8 +99,10 @@ def prepare_alca_prompt_job(ctx: RunContext, files_to_process) -> Optional[JobSp
     input_files = {f for f in files_to_process if Path(f).exists()}
     if not input_files:
         return None
+    # Read now: the job deletes its inputs, their lineage with them.
+    lumisections = lineage.lumisections_of(input_files)
 
-    job_dir = Path(ctx.working_dir) / _job_dir_name(input_files)
+    job_dir = Path(ctx.working_dir) / lineage.job_dir_name("alcaPromptJob", ctx.run_number, input_files, lumisections)
     job_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(job_dir, 0o777)
 
@@ -125,8 +121,6 @@ def prepare_alca_prompt_job(ctx: RunContext, files_to_process) -> Optional[JobSp
         python_config_mods = f"cat <<@EOF>> {python_filename}\n{mods}\n@EOF\n"
 
     rm_express_files = "\n".join(f"  rm {p}\n  rm -f {lineage.path_of(p)}" for p in input_files)
-    # Read now: the job deletes its inputs, their lineage with them.
-    lumisections = lineage.lumisections_of(input_files)
     # What the job leaves that nothing reads, such as EcalPedestals' 600 MB EcalTestPulsesRaw.root. A failure there
     # only goes in the log: by then the job's inputs are gone, so failing it would leave nothing to retry with.
     cleanup = conf.get("cleanup_command", "").strip()

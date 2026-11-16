@@ -351,6 +351,7 @@ def test_prepare_and_launch_express_job_full_cycle(isolated_env, fake_eos, job_r
     script = script_path.read_text(encoding="utf-8")
     assert "cmsDriver.py expressStep2" in script
     assert job_spec.output_file == "run398600_LS0051To0051_ecalPedsStep2.root"
+    assert job_spec.script_name.startswith("cmsDriver_run398600_LS0051To0051_")
 
     step2.run_express_job(job_spec)
     assert len(job_runner) == 1

@@ -303,8 +303,9 @@ The decision logic of the three loops -- OMS/EOS querying, run latching, lumisec
 batching and timeouts, cmsDriver script preparation -- is also available as plain functions with
 no orchestration dependency in `ngt_calibration_loop/` (`step2.py`/`step3.py`/`step4.py` hold
 each step's logic; `config.py`, `oms.py`, `eos.py` and `shell.py` are shared helpers). They keep
-their state on disk instead of in memory, and Step 3/4 job directories are named from a content
-hash of their input files (`alcaPromptJob_<hash>`, `harvestJob_<hash>`) instead of a counter, so
+their state on disk instead of in memory, and Step 3/4 job directories are named after their run,
+their lumisections and a content hash of their input files
+(`alcaPromptJob_run<N>_LS<first>To<last>_<hash>`, `harvestJob_...`) instead of a counter, so
 a retried job reproduces the same directory instead of double-submitting.
 `shell.run_job_script` is the one seam that actually launches a job script, blocking until it
 completes (the FSM scripts' `subprocess.Popen(...)` never checked the result). `oms.run_status`
@@ -636,9 +637,9 @@ together every time, so more statistics improve the payload.
 
 Two behavior changes from the original FSM were needed because Airflow DAG runs, unlike the
 old long-lived process, don't keep in-memory state across cycles:
-1. Step 3/4 job directories (`alcaPromptJob_<hash>`, `harvestJob_<hash>`) are named from a
-   content hash of their input files instead of a monotonic counter, so a retried task
-   reproduces the same directory instead of double-submitting.
+1. Step 3/4 job directories (`alcaPromptJob_run<N>_LS<first>To<last>_<hash>`, `harvestJob_...`)
+   are named from a content hash of their input files instead of a monotonic counter, so a
+   retried task reproduces the same directory instead of double-submitting.
 2. "Already processed" bookkeeping (`allLSProcessed.log` etc.) is written incrementally after
    every cycle instead of only at final cleanup, and read back at the top of each new cycle.
 
@@ -842,7 +843,7 @@ $DATA_BASE_PATH/{calibration}/
     ├── runStart.log            # Step 2: ISO timestamp
     ├── runEnd.log              # Step 2: signals completion
     │
-    ├── cmsDriver_<hash>.sh     # Step 2: job script (self-deletes on success)
+    ├── cmsDriver_run*_LS*_<hash>.sh  # Step 2: job script (self-deletes on success)
     ├── run*_LS*_step2.py       # Step 2: CMSSW Python configs
     ├── run*_LS*_step2.log      # Step 2: job logs
     ├── run*_LS*_step2.root     # Step 2: RECO output files
@@ -853,14 +854,14 @@ $DATA_BASE_PATH/{calibration}/
     ├── allStep2FilesProcessed.log      # Step 3: incrementally-updated processed-files log
     ├── allStep3FilesProcessed.log      # Step 4: rewritten each cycle with the full harvested set
     │
-    ├── alcaPromptJob_<hash>/           # Step 3: one ALCA job per distinct input-file batch
+    ├── alcaPromptJob_run*_LS*_<hash>/  # Step 3: one ALCA job per distinct input-file batch
     │   ├── ALCAOUTPUT.sh
     │   ├── run*_step3.py
     │   ├── stdout.log / stderr.log
     │   ├── PromptCalibProd*.root
     │   └── *_job.txt                   # witness file
     │
-    └── harvestJob_<hash>/              # Step 4: one harvest job per distinct input-file set
+    └── harvestJob_run*_LS*_<hash>/     # Step 4: one harvest job per distinct input-file set
         ├── HARVESTING.sh               # cmsRun ALCAHARVEST only
         ├── UPLOAD.sh                   # uploadConditions.py -- separate, independently retried
         ├── run*_step4.py
@@ -870,8 +871,9 @@ $DATA_BASE_PATH/{calibration}/
         └── {final_db_name}.db
 ```
 
-(`alcaPromptJob_<hash>`/`harvestJob_<hash>` replace the old FSM's sequentially-numbered
-`alcaPromptJob000`/`harvestJob000` -- see "Why Airflow" above for why.)
+(`alcaPromptJob_run*_LS*_<hash>`/`harvestJob_run*_LS*_<hash>` replace the old FSM's sequentially-numbered
+`alcaPromptJob000`/`harvestJob000` -- see "Why Airflow" above for why. The LS part is the first and last
+lumisection the job's inputs hold, from their lineage, and is left out where that isn't known.)
 
 ## Running a live demo with Airflow
 

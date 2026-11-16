@@ -10,6 +10,7 @@ answer would be a wrong one.
     {"lumisections": [1246, 1247, ...], "inputs": ["/path/of/an/input.root", ...]}
 """
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -18,6 +19,14 @@ SUFFIX = ".lineage.json"
 
 def path_of(output):
     return Path(f"{output}{SUFFIX}")
+
+
+def job_dir_name(prefix, run_number, inputs, lumisections):
+    """`<prefix>_run<N>_LS<first>To<last>_<hash of the inputs>`, a job's directory: the hash keeps a retry in the same
+    one, the rest says what the job is for. No LS part if the inputs' lumisections aren't known."""
+    digest = hashlib.sha1("|".join(sorted(str(p) for p in inputs)).encode("utf-8")).hexdigest()[:10]
+    ls_range = f"_LS{min(lumisections):04d}To{max(lumisections):04d}" if lumisections else ""
+    return f"{prefix}_run{run_number}{ls_range}_{digest}"
 
 
 def write(output, lumisections, inputs):
