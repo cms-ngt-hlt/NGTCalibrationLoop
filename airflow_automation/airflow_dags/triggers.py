@@ -92,20 +92,21 @@ def _watermark_delete(accessor, key, fallback_path):
 
 class RunWatcherTrigger(BaseEventTrigger):
     """Watches OMS for a new PROTONS/collisions run and yields one
-    ``TriggerEvent({"run_number", "run_start_time"})`` per genuinely-new run,
-    updating ``Asset("ngt://runs")``.
+    ``TriggerEvent({"run_number", "run_start_time", "ended", "last_ls"})`` per
+    genuinely-new run, updating ``Asset("ngt://runs")``.
 
     Calibration-agnostic on purpose: `filltype`/`l1hltmode` are identical
     across all three calibration YAMLs, so one `oms.find_new_run` query (using
-    the first calibration's config) covers every calibration. It calls
-    `oms.find_new_run` (pure query, no side effects) -- creating the per-
-    calibration working directories is `ngt_watch_run_primer`'s job.
+    the first calibration's config, with the lowest minLsToProcess of the
+    three) covers every calibration. It calls `oms.find_new_run` (pure query,
+    no side effects) -- latching each calibration onto the run, with its own
+    minLsToProcess, is `ngt_watch_run_primer`'s job, from this event alone.
 
     Already-seen run numbers are remembered in this Asset's AssetStateStore
     (`seen_runs` key); if that store isn't available they fall back to
-    ``DATA_BASE_PATH/_ngt_watch_runs_seen.log``. `oms.find_new_run`'s own
-    "working dir already exists" check is a second line of defence once the
-    primer has run.
+    ``DATA_BASE_PATH/_ngt_watch_runs_seen.log``. The search passes over them,
+    as it does a run the first calibration has a working dir for: one it didn't
+    latch has none.
 
     An OMS outage doesn't end the watch. `oms.find_new_run` raises on one, and
     the triggerer restarts a trigger that raises at once: a restart loop. So the
@@ -121,7 +122,7 @@ class RunWatcherTrigger(BaseEventTrigger):
     def serialize(self) -> tuple[str, dict[str, Any]]:
         return ("airflow_dags.triggers.RunWatcherTrigger", {"poll_interval": self.poll_interval})
 
-    def _find_run(self):
+    def _find_run(self, announced):
         ngt_params = config.load_ngt_parameters()
         calib_config = config.load_calibration_config(CALIBRATIONS[0])
         data_base_path = ngt_params.get("DATA_BASE_PATH", "/data/ngt")
@@ -131,7 +132,12 @@ class RunWatcherTrigger(BaseEventTrigger):
             data_base_path,
             CALIBRATIONS[0],
             max_latch_time_hours=s2.get("maxLatchTimeHours", step2.DEFAULT_MAX_LATCH_TIME_HOURS),
-            min_ls_to_process=s2["minLsToProcess"],
+            # A run any calibration would take; the primer applies each one's own.
+            min_ls_to_process=min(
+                config.load_calibration_config(c)["step_2_config"]["minLsToProcess"] for c in CALIBRATIONS
+            ),
+            # Including those the first calibration didn't latch, which have no directory of its own.
+            skip={int(run) for run in announced},
         )
 
     def _seen_fallback_path(self):
@@ -147,8 +153,9 @@ class RunWatcherTrigger(BaseEventTrigger):
         fallback = self._seen_fallback_path()
         failed_polls = 0
         while True:
+            seen = {str(x) for x in _watermark_get(accessor, "seen_runs", fallback)}
             try:
-                latched = await asyncio.to_thread(self._find_run)
+                latched = await asyncio.to_thread(self._find_run, seen)
             except Exception:  # an OMS outage -- see the class docstring
                 failed_polls += 1
                 if failed_polls == 1:
@@ -161,18 +168,18 @@ class RunWatcherTrigger(BaseEventTrigger):
             if failed_polls:
                 self.log.info(f"OMS answered again after {failed_polls} failed poll(s)")
                 failed_polls = 0
-            if latched is not None:
-                seen = {str(x) for x in _watermark_get(accessor, "seen_runs", fallback)}
-                if str(latched.run_number) not in seen:
-                    _watermark_set(accessor, "seen_runs", sorted(seen | {str(latched.run_number)}), fallback)
-                    self.log.info(f"New run {latched.run_number} -> updating Asset ngt://runs")
-                    yield TriggerEvent(
-                        {
-                            "run_number": latched.run_number,
-                            "run_start_time": latched.run_start_time.isoformat(),
-                        }
-                    )
-                    return
+            if latched is not None:  # not one already seen: _find_run passes over those
+                _watermark_set(accessor, "seen_runs", sorted(seen | {str(latched.run_number)}), fallback)
+                self.log.info(f"New run {latched.run_number} -> updating Asset ngt://runs")
+                yield TriggerEvent(
+                    {
+                        "run_number": latched.run_number,
+                        "run_start_time": latched.run_start_time.isoformat(),
+                        "ended": latched.ended,
+                        "last_ls": latched.last_ls,
+                    }
+                )
+                return
             await asyncio.sleep(self.poll_interval)
 
 

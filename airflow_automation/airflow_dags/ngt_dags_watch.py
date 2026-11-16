@@ -7,11 +7,10 @@ Four static Assets, four AssetWatchers, four DAGs:
 - Asset("ngt://runs") with AssetWatcher(RunWatcherTrigger): polls OMS for a new collisions run, the same query for
   every calibration, and yields one event per new run.
 
-- ngt_watch_run_primer, schedule=[Asset("ngt://runs")]: step2.find_new_run for each calibration, which creates
-  DATA_BASE_PATH/<cal>/run<N>/runStart.log. That directory is what sets the file watchers to work: an AssetWatcher
-  can't be started by an event, so they always run, idle until a run directory appears. Retried
-  (_process_tasks.PRIME_RETRY_KWARGS): find_new_run raises during an OMS outage, and the run watcher won't announce
-  the run again.
+- ngt_watch_run_primer, schedule=[Asset("ngt://runs")]: latches each calibration onto the run the event names
+  (step2.prime_run, which asks OMS nothing), creating DATA_BASE_PATH/<cal>/run<N>/runStart.log, unless the run had
+  ended shorter than that calibration's minLsToProcess. That directory is what sets the file watchers to work: an
+  AssetWatcher can't be started by an event, so they always run, idle until a run directory appears.
 
 - Asset("ngt://files/<cal>") with AssetWatcher(LumisectionFileWatcherTrigger), x3: watches its calibration's active
   run (the newest run directory with runStart.log and no runEnd.log) through step2.check_ls_for_processing, and
@@ -26,10 +25,12 @@ The watchers run in the triggerer, and only while their DAG is unpaused.
 
 import logging
 import os
+from datetime import datetime
 
 import yaml
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.sdk import DAG, Asset, AssetWatcher
+from airflow.sdk.exceptions import AirflowSkipException
 
 from airflow_dags import _process_tasks as pp
 from airflow_dags import triggers
@@ -85,21 +86,18 @@ FILE_ASSETS = {
 
 
 def _prime_run(**context):
-    announced_run = pp.latest_event_payload(context).get("run_number")
+    run = pp.latest_event_payload(context)
+    if not run:
+        raise AirflowSkipException("not triggered by the run watcher's event -- no run to prime")
+    run_number = int(run["run_number"])
+    run_start_time = datetime.fromisoformat(run["run_start_time"])
 
-    created = []
-    for calibration in CALIBRATIONS:
-        latched = step2.find_new_run(calibration)  # None if the run's directory is already there
-        if latched is not None:
-            created.append((calibration, latched))
-
-    if created:
-        logging.info(
-            f"Primed run {announced_run}: created working dirs for "
-            f"{', '.join(f'{c} run {r}' for c, r in created)} -- file watchers will pick them up"
-        )
-    else:
-        logging.info(f"Run {announced_run} already primed for all calibrations (working dirs present) -- nothing to do")
+    latched = [
+        calibration
+        for calibration in CALIBRATIONS
+        if step2.prime_run(calibration, run_number, run_start_time, run.get("ended", False), run.get("last_ls"))
+    ]
+    logging.info(f"Run {run_number}: latched {', '.join(latched) or 'nothing new'} for the file watchers")
 
 
 # --- DAG assembly ----------------------------------------------------------------------

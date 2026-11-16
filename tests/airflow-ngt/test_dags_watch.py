@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import requests
+import yaml
 
 pytest.importorskip("airflow")
 
@@ -204,7 +204,47 @@ def test_run_watcher_yields_for_a_new_run(isolated_env):
     assert events is not None and len(events) == 1
     assert events[0]["run_number"] == 398601
     assert "run_start_time" in events[0]
+    assert (events[0]["ended"], events[0]["last_ls"]) == (False, 100)
     assert "398601" in t.asset_state_store.by_name[trig.RUNS_ASSET_NAME]["seen_runs"]
+
+
+def _raise_sistripbad_min_ls(isolated_env):
+    """SiStripBad, the first calibration, with a minLsToProcess above BeamSpot's 1."""
+    path = isolated_env.calib_yaml_dir / "SiStripBad.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["step_2_config"]["minLsToProcess"] = 100
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+
+def test_run_watcher_announces_a_run_any_calibration_would_take(isolated_env):
+    """It looks with the lowest minLsToProcess of the three, whichever calibration comes first: the primer applies each
+    one's own."""
+    _raise_sistripbad_min_ls(isolated_env)
+    now = datetime.now(timezone.utc)
+    omsapi.configure_runs([make_run(398601, start_time=now - timedelta(hours=1), end_time=now, last_ls=10)])
+    t = trig.RunWatcherTrigger(poll_interval=0.01)
+    t.asset_state_store = FakeAssetStateStore()
+
+    events = _drive(t)
+
+    assert [(e["run_number"], e["ended"], e["last_ls"]) for e in events] == [(398601, True, 10)]  # BeamSpot's is 1
+
+
+def test_run_watcher_gets_past_a_run_the_first_calibration_did_not_latch(isolated_env):
+    """Run 398601 was announced and only BeamSpot took it, so SiStripBad has no directory for it."""
+    _raise_sistripbad_min_ls(isolated_env)
+    now = datetime.now(timezone.utc)
+    omsapi.configure_runs(
+        [
+            make_run(398601, start_time=now - timedelta(hours=2), end_time=now - timedelta(hours=1), last_ls=10),
+            make_run(398602, start_time=now - timedelta(minutes=5)),
+        ]
+    )
+    t = trig.RunWatcherTrigger(poll_interval=0.01)
+    t.asset_state_store = FakeAssetStateStore()
+    t.asset_state_store.by_name[trig.RUNS_ASSET_NAME] = {"seen_runs": ["398601"]}
+
+    assert [e["run_number"] for e in _drive(t) or []] == [398602]
 
 
 def test_run_watcher_skips_a_run_already_in_the_state_store(isolated_env):
@@ -358,33 +398,42 @@ def test_file_watcher_active_run_ignores_a_finalized_run_dir(isolated_env):
 # --- run primer callable ------------------------------------------------------
 
 
-def test_prime_run_creates_working_dirs_for_all_calibrations(isolated_env):
-    omsapi.configure_runs([make_run(398601, start_time=datetime.now(timezone.utc) - timedelta(minutes=5))])
+RUN_START = datetime(2026, 11, 16, 10, 0, tzinfo=timezone.utc)
 
-    watch._prime_run(**{"triggering_asset_events": make_triggering({"run_number": "398601"})})
+
+def _run_event(**fields):
+    """The context of a primer run woken by the run watcher's event for run 398601."""
+    payload = {"run_number": 398601, "run_start_time": RUN_START.isoformat(), "ended": False, "last_ls": 100}
+    return {"triggering_asset_events": make_triggering({**payload, **fields})}
+
+
+def test_prime_run_latches_every_calibration_from_the_event_asking_oms_nothing(isolated_env, dagbag):
+    """It's still retried (PRIME_RETRY_KWARGS): the run watcher announces a run once."""
+    omsapi.set_failure(True)  # every OMS query raises
+
+    watch._prime_run(**_run_event())
 
     for calibration in CALIBRATIONS:
-        run_dir = isolated_env.data_dir / calibration / "run398601"
-        assert (run_dir / step2_lib.RUN_START_LOG_NAME).exists()
+        run_start = isolated_env.data_dir / calibration / "run398601" / step2_lib.RUN_START_LOG_NAME
+        assert run_start.read_text(encoding="utf-8") == RUN_START.isoformat()
+    assert dagbag.dags[watch.RUN_PRIMER_DAG_ID].get_task("prime_run").retries == pp.PRIME_RETRY_KWARGS["retries"] > 0
 
 
 def test_prime_run_is_idempotent(isolated_env):
-    omsapi.configure_runs([make_run(398601, start_time=datetime.now(timezone.utc) - timedelta(minutes=5))])
-    ctx = {"triggering_asset_events": make_triggering({"run_number": "398601"})}
-    watch._prime_run(**ctx)
-    watch._prime_run(**ctx)  # must not raise on the second call
+    watch._prime_run(**_run_event())
+    watch._prime_run(**_run_event())  # must not raise on the second call
 
 
-def test_prime_run_fails_on_an_oms_outage_so_airflow_retries_it(isolated_env, dagbag):
-    """The run watcher has already marked the run seen, so prime_run must not swallow an outage
-    as "nothing to prime" -- it fails, and its retries (PRIME_RETRY_KWARGS) prime the run later."""
-    omsapi.configure_runs([make_run(398601, start_time=datetime.now(timezone.utc) - timedelta(minutes=5))])
-    omsapi.set_failure("connection_error")
-    with pytest.raises(requests.exceptions.ConnectionError):
-        watch._prime_run(**{"triggering_asset_events": make_triggering({"run_number": "398601"})})
+def test_prime_run_leaves_out_a_calibration_an_ended_run_is_too_short_for(isolated_env):
+    watch._prime_run(**_run_event(ended=True, last_ls=10))  # EcalPedestals' minLsToProcess is 50, the others' 1
 
-    prime_run = dagbag.dags[watch.RUN_PRIMER_DAG_ID].get_task("prime_run")
-    assert prime_run.retries == pp.PRIME_RETRY_KWARGS["retries"] > 0
+    latched = {c for c in CALIBRATIONS if (isolated_env.data_dir / c / "run398601").exists()}
+    assert latched == {"SiStripBad", "BeamSpot"}
+
+
+def test_prime_run_skips_without_a_run_event(isolated_env):
+    with pytest.raises(AirflowSkipException):
+        watch._prime_run(**{"triggering_asset_events": {}})
 
 
 # --- run_and_file_from_context (the _process_tasks input seam) ---------------

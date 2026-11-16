@@ -128,7 +128,7 @@ flowchart TB
 
     OMS -- poll --> RW
     RW -- "new run N\n(one event per run)" --> RUNS
-    RUNS -- "schedule=[ngt://runs]" --> PRIMER["ngt_watch_run_primer\ntask: step2.find_new_run(cal) x3\n-> DATA/<cal>/run<N>/runStart.log"]
+    RUNS -- "schedule=[ngt://runs]" --> PRIMER["ngt_watch_run_primer\ntask: step2.prime_run(cal, N) x3\n-> DATA/<cal>/run<N>/runStart.log"]
     PRIMER -. "disk state:\nactive run dir per calibration" .-> FW2
     OMS -- poll --> FW2
     FW2 -- "new file\n(one event PER file)" --> F2
@@ -145,15 +145,17 @@ While that DAG is unpaused, the triggerer runs `RunWatcherTrigger.run()` continu
 
 - polls `oms.find_new_run(...)` — **calibration-agnostic**: `filltype: "PROTONS"` and
   `l1hltmode: "collisions2026"` are identical across all three calibration YAMLs, so one query
-  (using the first calibration's config) covers every calibration. It is `oms.find_new_run`
-  (pure query, **no side effects**), not `step2.find_new_run` (which creates directories — that
-  is the primer's job).
-- on a genuinely-new run it yields `TriggerEvent({"run_number": N, "run_start_time": ...})`, which
-  updates `Asset("ngt://runs")` and triggers `ngt_watch_run_primer`. It then `return`s; the
-  triggerer auto-restarts it (§1; confirmed live against Airflow 3.3.1).
+  (using the first calibration's config, with the lowest `minLsToProcess` of the three) covers
+  every calibration. It is `oms.find_new_run` (pure query, **no side effects**): latching is the
+  primer's job.
+- on a genuinely-new run it yields `TriggerEvent({"run_number": N, "run_start_time": ..., "ended":
+  ..., "last_ls": ...})`, everything the primer needs, which updates `Asset("ngt://runs")` and
+  triggers `ngt_watch_run_primer`. It then `return`s; the triggerer auto-restarts it (§1;
+  confirmed live against Airflow 3.3.1).
 - **dedup**: already-yielded run numbers are held in this Asset's `AssetStateStore` under
-  `seen_runs` (see §4); `oms.find_new_run`'s own "working dir already exists" check is a second
-  line of defence once the primer has run.
+  `seen_runs` (see §4), and the search passes over them (`oms.find_new_run(skip=...)`) as it does
+  a run the first calibration has a working dir for. It has to: the first calibration may not
+  latch a run another takes, and the search would otherwise return that run on every poll.
 - **OMS outages**: `oms.find_new_run` raises on a connection error, timeout or HTTP error (unlike
   the other OMS helpers, which fall back to a safe default), and `run()` catches that rather than
   letting the trigger die: it logs the first failed poll with its traceback, keeps polling at
@@ -164,12 +166,12 @@ While that DAG is unpaused, the triggerer runs `RunWatcherTrigger.run()` continu
 
 ### `ngt_watch_run_primer` — `schedule=[Asset("ngt://runs")]`
 
-One task, `prime_run`: calls `step2.find_new_run(calibration)` (idempotent) for
-each of the three calibrations, which creates `DATA_BASE_PATH/<cal>/run<N>/` + `runStart.log`.
-That queries OMS again, so `prime_run` is retried (`_process_tasks.PRIME_RETRY_KWARGS`: 5 retries,
-30 s doubling): the watcher has already marked the run seen and won't announce it again, so a
-`prime_run` lost to an OMS outage would lose the run. Confirmed live without the retries: OMS went
-down just after the watcher announced a run, `prime_run` failed once, and the run was never primed.
+One task, `prime_run`: latches each of the three calibrations onto the run the event names
+(`step2.prime_run`, idempotent), which creates `DATA_BASE_PATH/<cal>/run<N>/` + `runStart.log`,
+unless the run had already ended with fewer lumisections than that calibration's
+`minLsToProcess`. It asks OMS nothing, so an OMS outage can't lose the run between the watcher
+announcing it and the primer latching it. It is still retried (`_process_tasks.PRIME_RETRY_KWARGS`:
+5 retries, 30 s doubling): the watcher has marked the run seen and won't announce it again.
 
 This is the answer to "a run-asset update *starts* per-calibration file watching": an
 `AssetWatcher` cannot be spawned by an event — it is registered at DAG-parse time and runs from
@@ -341,6 +343,6 @@ triggers' async `run()` driven to completion with an in-memory fake `AssetStateS
 keeps polling through an OMS outage and announces the run once OMS answers again;
 `LumisectionFileWatcherTrigger` yields one event per new file, skips emitted files, finalizes on
 `check_ls_for_processing` `final` or the OMS run-end grace, stays idle with no run dir. Plus
-`prime_run` (creates the 3 working dirs, idempotent, fails -- to be retried -- on an OMS outage)
-and `run_and_file_from_context` (conf and Asset-event shapes). Run:
+`prime_run` (latches all three from the event alone, idempotent, leaves out a calibration an ended
+run is too short for) and `run_and_file_from_context` (conf and Asset-event shapes). Run:
 `pytest tests/airflow-ngt/test_dags_watch.py`.

@@ -1022,9 +1022,10 @@ static, driven by `AssetWatcher`s.
 - `Asset("ngt://runs")` with a `RunWatcherTrigger` -- an event-driven `BaseEventTrigger` that
   runs continuously in the `triggerer` (while `ngt_watch_run_primer` is unpaused), polls OMS
   calibration-agnostically, and yields one event per new run.
-- `ngt_watch_run_primer` (`schedule=[Asset("ngt://runs")]`) -- calls `step2.find_new_run` per
-  calibration to create the working dirs the file watchers gate on. (An `AssetWatcher` can't be
-  *spawned* by an event; the file watchers are always running, just idle until a run dir exists.)
+- `ngt_watch_run_primer` (`schedule=[Asset("ngt://runs")]`) -- latches each calibration onto the
+  run the event names (`step2.prime_run`, no OMS query), creating the working dirs the file
+  watchers gate on. (An `AssetWatcher` can't be *spawned* by an event; the file watchers are always
+  running, just idle until a run dir exists.)
 - `Asset("ngt://files/<cal>")` x3 with a `LumisectionFileWatcherTrigger` -- watches that
   calibration's active run dir and yields **one event per file** (with
   `step2.check_ls_for_processing` as the "is there something yet" check); writes
