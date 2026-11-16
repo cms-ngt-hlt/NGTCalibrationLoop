@@ -1,10 +1,11 @@
-"""EOS file discovery via edmFileUtil / xrdfs.
+"""EOS file discovery: `xrdfs ls` for which files there are, edmFileUtil for the lumisections in each.
 
-Ported from NGTLoopStep2.py's edmFileUtilCommand/GetListOfAvailableFiles/
-LSavailable methods as stateless functions operating on an explicit path,
-rather than instance attributes.
+Ported from NGTLoopStep2.py's edmFileUtilCommand/GetListOfAvailableFiles/LSavailable methods as functions of an
+explicit path, rather than of instance attributes. Unlike them, edmFileUtil reads a file once per process
+(`lumisections`), not on every look.
 """
 
+import functools
 import logging
 import re
 import subprocess
@@ -12,6 +13,12 @@ import subprocess
 from . import config
 
 EOS_PREFIX = "root://eoscms.cern.ch/"
+# A row of `edmFileUtil --eventsInLumi`: run, lumisection, events.
+_LUMISECTION_ROW = re.compile(r"^\s*\d+\s+(\d+)\s+", re.MULTILINE)
+
+
+class UnreadableFile(Exception):
+    """edmFileUtil couldn't read the file: it's broken, or can't be reached just now."""
 
 
 def input_prefix():
@@ -27,13 +34,24 @@ def edm_file_util(filename):
     return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
 
 
-def list_available_files(path_where_files_appear):
-    """List all valid ROOT files at path_where_files_appear on EOS, skipping unavailable ones."""
-    logging.info(f"list_available_files: using path {path_where_files_appear}")
+@functools.lru_cache(maxsize=16384)
+def lumisections(filename):
+    """The lumisections in one EOS file, from edmFileUtil. Asked once per process for a file it could read, which
+    doesn't change: the file watcher looks at every file of its run on every poll. UnreadableFile isn't remembered,
+    so a file that can't be read yet is tried again next time."""
+    output = edm_file_util(filename).stdout
+    if "ERR" in output:
+        raise UnreadableFile(filename)
+    return frozenset(int(match.group(1)) for match in _LUMISECTION_ROW.finditer(output))
+
+
+def available_files(path_where_files_appear):
+    """{file: its lumisections} for every file at path_where_files_appear on EOS that edmFileUtil can read."""
+    logging.info(f"available_files: using path {path_where_files_appear}")
 
     if not path_where_files_appear:
         logging.critical("path_where_files_appear is not set. Cannot list files.")
-        return []
+        return {}
 
     cmd = f"xrdfs {input_prefix()} ls {path_where_files_appear}"
     logging.info(f"Running command: {cmd}")
@@ -49,24 +67,10 @@ def list_available_files(path_where_files_appear):
             result.returncode, result.stdout, result.stderr,
         )
 
-    all_files = result.stdout.strip().splitlines()
-
-    final_list = []
-    for file in all_files:
-        output = edm_file_util(file)
-        if "ERR" in output.stdout:
+    available = {}
+    for file in result.stdout.strip().splitlines():
+        try:
+            available[file] = lumisections(file)
+        except UnreadableFile:
             logging.warning(f"Following file won't be processed(skipping): {file}")
-        else:
-            final_list.append(file)
-    return final_list
-
-
-def ls_available(path_where_files_appear):
-    """Return the highest lumisection number found across all currently available files."""
-    available_files = list_available_files(path_where_files_appear)
-    ls_numbers = set()
-    for file_path in available_files:
-        result = edm_file_util(file_path)
-        for match in re.finditer(r"^\s*\d+\s+(\d+)\s+", result.stdout, re.MULTILINE):
-            ls_numbers.add(int(match.group(1)))
-    return max(ls_numbers, default=0)
+    return available

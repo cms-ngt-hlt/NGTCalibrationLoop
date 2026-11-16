@@ -63,6 +63,14 @@ def _reset_oms_stub():
 
 
 @pytest.fixture(autouse=True)
+def _forget_lumisections():
+    """eos.lumisections remembers each file's for the whole process, and each test has a fake EOS of its own."""
+    from ngt_calibration_loop import eos  # pylint: disable=import-outside-toplevel
+
+    eos.lumisections.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def _skip_local_env_overrides(monkeypatch):
     """A developer's gitignored scenario-player/local_sim_env.sh (or local_airflow_env.sh) beats
     the environment, so an NGT_DEV_HOME in it would send every test that spawns sim_env.sh or

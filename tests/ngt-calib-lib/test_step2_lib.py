@@ -244,6 +244,33 @@ def test_broken_eos_files_are_skipped(isolated_env, fake_eos):
     assert decision.action == "wait"
 
 
+def test_edmfileutil_reads_a_readable_file_once_per_process(isolated_env, fake_eos, monkeypatch):
+    """The file watcher looks at every file of its run on every poll, and after the run's end at their lumisections
+    too. A file that can't be read is tried again each time, until it can."""
+    now = datetime.now(timezone.utc)
+    omsapi.configure_runs([make_run(398600, start_time=now - timedelta(hours=1), end_time=now, last_ls=100)])
+    ctx = step2.build_run_context(CALIBRATION, step2.find_new_run(CALIBRATION))
+    done = fake_eos.add_file(f"{ctx.path_where_files_appear}/run398600_ls0051.root", run_number=398600, ls_numbers=[51])
+    broken = fake_eos.add_broken_file(f"{ctx.path_where_files_appear}/run398600_ls0099.root")
+    (ctx.working_dir / step2.PROCESSED_LOG_NAME).write_text(done + "\n", encoding="utf-8")
+    reads = []
+    fake_run = subprocess.run  # the fake_eos fixture's
+
+    def counting_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd[0] == "edmFileUtil":
+            reads.append(Path(cmd[1]).name)
+        return fake_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counting_run)
+
+    for _ in range(3):
+        assert step2.check_ls_for_processing(ctx).action == "wait"  # the files have LS 51 of OMS's 100
+    assert (reads.count("run398600_ls0051.root"), reads.count("run398600_ls0099.root")) == (1, 3)
+
+    fake_eos.add_file(broken, run_number=398600, ls_numbers=[99])  # readable now
+    assert step2.check_ls_for_processing(ctx).ls_to_process == {broken}
+
+
 def test_no_new_files_and_still_time_stays_waiting(isolated_env, fake_eos):
     ctx = _latch_live_run(398600)
 

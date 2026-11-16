@@ -16,7 +16,6 @@ logic to avoid gigantic cmsRun jobs").
 
 import hashlib
 import logging
-import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -147,14 +146,14 @@ def _still_have_time(run_start_time, max_latch_time_hours):
     return delta.total_seconds() < (max_latch_time_hours * 60 * 60)
 
 
-def _run_has_ended_and_files_are_ready(run_number, run_start_time, max_latch_time_hours, path_where_files_appear):
+def _run_has_ended_and_files_are_ready(run_number, run_start_time, max_latch_time_hours, available):
     is_running, _last_ls = oms.daq_is_running(run_number)
     if is_running:
         return False
     if not _still_have_time(run_start_time, max_latch_time_hours):
         return True  # time's up -> treat as caught up regardless of file counts
     last_ls_oms = oms.last_ls_run_number(run_number)
-    last_ls_available = eos.ls_available(path_where_files_appear)
+    last_ls_available = max((ls for lumisections in available.values() for ls in lumisections), default=0)
     return abs(int(last_ls_oms) - int(last_ls_available)) <= int(last_ls_oms * 0.04)
 
 
@@ -172,8 +171,8 @@ def check_ls_for_processing(ctx: RunContext):
     ThereAreLSWaiting/ThereAreEnoughLS, RunHasEndedAndFilesAreReady), in the
     same precedence order as the original transition list."""
     already_processed = load_already_processed(ctx.working_dir)
-    available = set(eos.list_available_files(ctx.path_where_files_appear))
-    ls_to_process = available - already_processed
+    available = eos.available_files(ctx.path_where_files_appear)
+    ls_to_process = set(available) - already_processed
 
     still_have_time = _still_have_time(ctx.run_start_time, ctx.max_latch_time_hours)
     enough_ls = len(ls_to_process) >= MINIMUM_LS_PER_BATCH
@@ -184,9 +183,7 @@ def check_ls_for_processing(ctx: RunContext):
     if ls_to_process and enough_ls:
         return CycleDecision(action="batch", ls_to_process=ls_to_process, still_have_time=True)
 
-    if _run_has_ended_and_files_are_ready(
-        ctx.run_number, ctx.run_start_time, ctx.max_latch_time_hours, ctx.path_where_files_appear
-    ):
+    if _run_has_ended_and_files_are_ready(ctx.run_number, ctx.run_start_time, ctx.max_latch_time_hours, available):
         return CycleDecision(action="final", ls_to_process=ls_to_process, still_have_time=True)
 
     return CycleDecision(action="wait", ls_to_process=ls_to_process, still_have_time=True)
@@ -206,9 +203,7 @@ def prepare_express_job(ctx: RunContext, ls_to_process) -> Optional[JobSpec]:
 
     ls_numbers = set()
     for file_path in express_ls:
-        result = eos.edm_file_util(str(file_path))
-        for match in re.finditer(r"^\s*\d+\s+(\d+)\s+", result.stdout, re.MULTILINE):
-            ls_numbers.add(int(match.group(1)))
+        ls_numbers.update(eos.lumisections(str(file_path)))
 
     min_ls = min(ls_numbers, default=None)
     max_ls = max(ls_numbers, default=None)
