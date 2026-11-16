@@ -322,6 +322,7 @@ def test_file_watcher_yields_exactly_one_event_per_run_invocation(isolated_env, 
     first = _drive(t)
     assert first is not None and len(first) == 1  # exactly one, then run() returns
     assert Path(first[0]["file"]).name == "run398601_ls0051.root"
+    assert first[0]["lumisections"] == [51]  # for the UI: a real file's name doesn't say
 
     # the triggerer would restart it; the next scan hands out the second file
     all_events = [first[0]] + (_drive(t) or [])

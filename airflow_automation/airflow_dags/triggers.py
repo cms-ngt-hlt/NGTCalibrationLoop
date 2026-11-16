@@ -19,7 +19,7 @@ from typing import Any, AsyncIterator
 from airflow.sdk import Asset
 from airflow.triggers.base import BaseEventTrigger, TriggerEvent
 
-from ngt_calibration_loop import config, oms, step2
+from ngt_calibration_loop import config, eos, oms, step2
 
 # Production default: 30 min. Overridable via _process_tasks.py's
 # NGT_RUN_END_GRACE_SECONDS (airflow_automation/airflow_demo/airflow_env.sh
@@ -185,8 +185,8 @@ class RunWatcherTrigger(BaseEventTrigger):
 
 class LumisectionFileWatcherTrigger(BaseEventTrigger):
     """Watches one calibration's currently-active run for new raw input files
-    and yields one ``TriggerEvent({"run_number", "file"})`` **per file**,
-    updating ``Asset("ngt://files/<calibration>")``.
+    and yields one ``TriggerEvent({"run_number", "file", "lumisections"})``
+    **per file**, updating ``Asset("ngt://files/<calibration>")``.
 
     "Currently-active run" is read from disk -- the newest
     ``DATA_BASE_PATH/<calibration>/run*/`` directory that has ``runStart.log``
@@ -256,6 +256,15 @@ class LumisectionFileWatcherTrigger(BaseEventTrigger):
         ctx = step2.build_run_context(self.calibration, run_number)
         return step2.check_ls_for_processing(ctx), ctx
 
+    @staticmethod
+    def _lumisections(file_path):
+        """What the event says the file holds, so that a DAG run's triggering event shows it in the UI. The check has
+        just read it (eos.lumisections remembers it); [] if the file can't be read any more."""
+        try:
+            return sorted(eos.lumisections(file_path))
+        except eos.UnreadableFile:
+            return []
+
     def _run_ended_grace_expired(self, run_end_time):
         if run_end_time is None:
             return False
@@ -287,8 +296,9 @@ class LumisectionFileWatcherTrigger(BaseEventTrigger):
                 if new:
                     file_path = new[0]  # exactly one per invocation -- see the class docstring
                     _watermark_set(accessor, key, sorted(already | {file_path}), fallback)
-                    self.log.info(f"[{self.calibration} run {run_number}] new file -> {file_path}")
-                    yield TriggerEvent({"run_number": run_number, "file": file_path})
+                    lumisections = await asyncio.to_thread(self._lumisections, file_path)
+                    self.log.info(f"[{self.calibration} run {run_number}] new file, LS {lumisections} -> {file_path}")
+                    yield TriggerEvent({"run_number": run_number, "file": file_path, "lumisections": lumisections})
                     return  # restart -> next scan hands out the next file
                 if decision.action == "final":
                     self.log.info(f"[{self.calibration} run {run_number}] check_ls_for_processing says final")

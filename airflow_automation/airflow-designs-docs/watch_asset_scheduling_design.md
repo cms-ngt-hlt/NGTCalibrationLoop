@@ -192,7 +192,8 @@ Registered on each `ngt_watch_process_<cal>`'s `schedule=`. `run()` loops:
 3. `action in ("batch", "final")` → of the files in `ls_to_process` not already processed
    (`step2.load_already_processed`) and not already handed out (`AssetStateStore` `emitted_run<N>`),
    **exactly one** — the lexicographically first — is added to the watermark and yielded as
-   `TriggerEvent({"run_number": N, "file": f})`, then `run()` returns. The triggerer auto-restarts
+   `TriggerEvent({"run_number": N, "file": f, "lumisections": [...]})`, then `run()` returns (the
+   lumisections are for the UI: a real file's name doesn't say). The triggerer auto-restarts
    the watcher and the next scan (one `poll_interval` later) hands out the next file. Yielding
    several at once is wrong: Airflow **coalesces asset events a watcher emits in the same instant
    into a single triggered DagRun**, so all but one file would be lost (found live). On `final` with nothing
@@ -320,8 +321,9 @@ per-run in this design is therefore carried *around* the asset identity rather t
 - **Calibration is the asset key** — fixed, small, parse-time-known — and there are exactly four
   assets forever, whatever the LHC does.
 - **`run_number` and `file` travel as event payload**, not as identity:
-  `TriggerEvent({"run_number": N, "file": f})` → `AssetEvent.extra["payload"]` (§1), read back
-  by `_process_tasks.run_and_file_from_context`.
+  `TriggerEvent({"run_number": N, "file": f, "lumisections": [...]})` → `AssetEvent.extra["payload"]`
+  (§1), read back by `_process_tasks.run_and_file_from_context`, and shown with each DAG run's
+  triggering event in the UI.
 - **Per-run state is a per-run *key* in a static Asset's `AssetStateStore`** (`emitted_run<N>`,
   §4), deleted when the run finalizes — instead of a per-run asset that would have to be
   garbage-collected.
