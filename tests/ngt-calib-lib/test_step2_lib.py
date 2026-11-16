@@ -129,6 +129,41 @@ def test_picks_earliest_of_several_eligible_runs(isolated_env):
     assert step2.find_new_run(CALIBRATION) == 398605  # earliest recent run, not the first in the list
 
 
+def test_find_new_run_passes_over_the_runs_it_is_told_to_skip(isolated_env):
+    now = datetime.now(timezone.utc)
+    omsapi.configure_runs(
+        [make_run(398600, start_time=now - timedelta(hours=1)), make_run(398601, start_time=now - timedelta(minutes=5))]
+    )
+    calib_config = config.load_calibration_config(CALIBRATION)
+
+    latched = oms.find_new_run(
+        calib_config, str(isolated_env.data_dir), CALIBRATION, max_latch_time_hours=8, min_ls_to_process=50,
+        skip={398600},
+    )
+
+    assert latched.run_number == 398601
+
+
+def test_prime_run_latches_a_run_found_elsewhere_without_asking_oms(isolated_env):
+    omsapi.set_failure(True)
+    start_time = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+
+    assert step2.prime_run(CALIBRATION, 398600, start_time) is True
+    assert step2.build_run_context(CALIBRATION, 398600).run_start_time == start_time
+    # Latched already: left as it is.
+    assert step2.prime_run(CALIBRATION, 398600, start_time - timedelta(hours=1)) is False
+    assert step2.build_run_context(CALIBRATION, 398600).run_start_time == start_time
+
+
+def test_prime_run_skips_a_run_that_ended_too_short_for_the_calibration(isolated_env):
+    start_time = datetime.now(timezone.utc) - timedelta(hours=2)
+
+    assert step2.prime_run(CALIBRATION, 398601, start_time, ended=True, last_ls=10) is False  # < minLsToProcess (50)
+    assert not (isolated_env.data_dir / CALIBRATION / "run398601").exists()
+    assert step2.prime_run(CALIBRATION, 398601, start_time, ended=True, last_ls=200) is True
+    assert step2.prime_run(CALIBRATION, 398602, start_time, ended=False, last_ls=10) is True  # still running
+
+
 def test_new_run_available_oms_outage_propagates(isolated_env):
     """find_new_run only guards q.data().json() against JSONDecodeError; a
     lower-level failure in q.data() itself (e.g. the OMS host being

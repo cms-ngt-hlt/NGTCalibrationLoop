@@ -14,6 +14,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 OMS_BASE_URL = "https://cmsoms.cms/agg/api"
 
@@ -28,6 +29,8 @@ def _client():
 class LatchedRun:
     run_number: int
     run_start_time: datetime
+    ended: bool
+    last_ls: Optional[int]  # None early in a run
 
 
 def last_ls_run_number(run_number):
@@ -110,13 +113,17 @@ def run_end_time(run_number):
     return datetime.fromisoformat(end_time_raw.replace("Z", "+00:00"))
 
 
-def find_new_run(calib_config, data_base_path, calibration_name, max_latch_time_hours, min_ls_to_process):
+def find_new_run(  # pylint: disable=too-many-arguments
+    calib_config, data_base_path, calibration_name, max_latch_time_hours, min_ls_to_process, *, skip=()
+):
     """Search OMS for a new PROTONS/collisions run to latch onto.
 
     Iterates over the 50 most recent runs matching the configured fill type and
     L1/HLT mode, selecting the earliest eligible run that is either currently
     active or recently ended with enough lumisections and no existing working
     directory. Returns a LatchedRun, or None if nothing eligible was found.
+    The run numbers in `skip` are passed over as if latched: the Airflow run
+    watcher's, which announces runs this calibration may not latch.
     """
     import requests  # pylint: disable=import-outside-toplevel
 
@@ -159,11 +166,11 @@ def find_new_run(calib_config, data_base_path, calibration_name, max_latch_time_
         delta = now_utc - run_start_time
         is_recent_run = int(delta.total_seconds()) < int(max_latch_time_hours * 60 * 60)
         run_dir = Path(data_base_path) / calibration_name / f"run{run_number}"
-        run_dir_missing = not run_dir.exists()
+        run_dir_missing = run_number not in skip and not run_dir.exists()
 
         if is_running and is_recent_run and run_dir_missing:
             logging.info(f"Found running run {run_number}, and no runDir for it {run_dir}")
-            found = (run_number, run_start_time, last_ls)
+            found = LatchedRun(run_number, run_start_time, ended=False, last_ls=last_ls)
             break
 
         if last_ls is None:
@@ -173,13 +180,12 @@ def find_new_run(calib_config, data_base_path, calibration_name, max_latch_time_
         run_to_be_processed = is_recent_run and run_dir_missing
         if run_ready and run_to_be_processed:
             logging.info(f"Found ended run {run_number}, and no runDir for it {run_dir}")
-            found = (run_number, run_start_time, last_ls)
+            found = LatchedRun(run_number, run_start_time, ended=True, last_ls=last_ls)
             break
 
     if found is None:
         logging.info("No new run available: no running recent run with missing runDir found.")
         return None
 
-    run_number, run_start_time, last_ls = found
-    logging.info(f"LATCHED run: {run_number}, last LS: {last_ls}")
-    return LatchedRun(run_number=run_number, run_start_time=run_start_time)
+    logging.info(f"LATCHED run: {found.run_number}, last LS: {found.last_ls}")
+    return found

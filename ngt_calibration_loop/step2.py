@@ -72,8 +72,7 @@ class JobSpec:
 
 
 def find_new_run(calibration_name):
-    """Look for a new run to latch onto via OMS, and if found, create its
-    working directory + runStart.log. Returns the run_number, or None."""
+    """Look for a new run to latch onto via OMS, and if found, latch it (prime_run). Returns the run_number, or None."""
     ngt_params = config.load_ngt_parameters()
     calib_config = config.load_calibration_config(calibration_name)
     data_base_path = ngt_params.get("DATA_BASE_PATH", "/data/ngt")
@@ -84,15 +83,31 @@ def find_new_run(calibration_name):
         calib_config, data_base_path, calibration_name,
         max_latch_time_hours=max_latch_time_hours, min_ls_to_process=min_ls_to_process,
     )
-    if latched is None:
+    if latched is None or not prime_run(calibration_name, latched.run_number, latched.run_start_time):
         return None
-
-    working_dir = Path(data_base_path) / calibration_name / f"run{latched.run_number}"
-    working_dir.mkdir(parents=True, exist_ok=True)
-    (working_dir / RUN_START_LOG_NAME).write_text(latched.run_start_time.isoformat(), encoding="utf-8")
-
-    logging.info(f"Started processing run {latched.run_number}!")
     return latched.run_number
+
+
+def prime_run(calibration_name, run_number, run_start_time, ended=False, last_ls=None):
+    """Latch a run found in OMS, here or elsewhere (the Airflow run watcher): create its working directory and
+    runStart.log. False, latching nothing, if it's latched already, or had ended with fewer lumisections than this
+    calibration's minLsToProcess (oms.find_new_run's rule for an ended run). Asks OMS nothing."""
+    ngt_params = config.load_ngt_parameters()
+    min_ls_to_process = config.load_calibration_config(calibration_name)["step_2_config"]["minLsToProcess"]
+    if ended and (last_ls or 0) < min_ls_to_process:
+        logging.info(
+            f"Not latching run {run_number}: it ended with {last_ls} LS, "
+            f"fewer than {calibration_name}'s minLsToProcess ({min_ls_to_process})"
+        )
+        return False
+
+    working_dir = Path(ngt_params.get("DATA_BASE_PATH", "/data/ngt")) / calibration_name / f"run{run_number}"
+    if (working_dir / RUN_START_LOG_NAME).exists():
+        return False
+    working_dir.mkdir(parents=True, exist_ok=True)
+    (working_dir / RUN_START_LOG_NAME).write_text(run_start_time.isoformat(), encoding="utf-8")
+    logging.info(f"Started processing run {run_number}!")
+    return True
 
 
 def build_run_context(calibration_name, run_number):
