@@ -307,8 +307,9 @@ their state on disk instead of in memory, and Step 3/4 job directories are named
 hash of their input files (`alcaPromptJob_<hash>`, `harvestJob_<hash>`) instead of a counter, so
 a retried job reproduces the same directory instead of double-submitting.
 `shell.run_job_script` is the one seam that actually launches a job script, blocking until it
-completes (the FSM scripts' `subprocess.Popen(...)` never checked the result). `oms.run_end_time`
-asks OMS directly for a run's end time. Three give-up timers (`step_2_config.maxLatchTimeHours`,
+completes (the FSM scripts' `subprocess.Popen(...)` never checked the result). `oms.run_status`
+asks OMS about a run in one query: running or not, its last LS, its end time. Three give-up
+timers (`step_2_config.maxLatchTimeHours`,
 `step_3_config`/`step_4_config.timeoutSeconds`) can be overridden by optional calibrationYAML keys
 -- absent in the production calibrationYAML, so production behavior is unaffected.
 `original_fsm_only/` holds the few functions only the original FSM orchestration used (the Step
@@ -1001,8 +1002,8 @@ otherwise still leave the file watcher polling for whatever's left
 of it -- confirmed live. Rather than changing `ngt_calibration_loop`'s shared decision logic
 (`step2.py`), this one lives
 entirely in `airflow_automation/airflow_dags/triggers.py`'s `LumisectionFileWatcherTrigger`: it
-queries OMS directly for the run's
-actual end time and gives up once that's `NGT_RUN_END_GRACE_SECONDS` in the past,
+takes the run's actual end time from OMS, as `check_ls_for_processing` reports it, and gives up
+once that's `NGT_RUN_END_GRACE_SECONDS` in the past,
 independent of `check_ls_for_processing`'s own run-start-relative timeout. See
 `watch_asset_scheduling_design.md` for the full writeup.
 

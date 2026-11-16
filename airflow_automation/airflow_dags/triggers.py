@@ -203,7 +203,8 @@ class LumisectionFileWatcherTrigger(BaseEventTrigger):
 
     On `step2.check_ls_for_processing` returning `final`, or the run having
     been OMS-ended for `run_end_grace_seconds` (this trigger's own check, run-end
-    relative rather than step2's run-start-relative `max_latch_time_hours`), it
+    relative rather than step2's run-start-relative `max_latch_time_hours`, of
+    the end time a `wait` decision brings, so that a poll asks OMS once), it
     writes `runEnd.log` via `step2.finalize_cycle` and goes idle.
 
     **One event per run() invocation.** Airflow coalesces asset events that a
@@ -255,11 +256,10 @@ class LumisectionFileWatcherTrigger(BaseEventTrigger):
         ctx = step2.build_run_context(self.calibration, run_number)
         return step2.check_ls_for_processing(ctx), ctx
 
-    def _run_ended_grace_expired(self, run_number):
-        end_time = oms.run_end_time(run_number)
-        if end_time is None:
+    def _run_ended_grace_expired(self, run_end_time):
+        if run_end_time is None:
             return False
-        return (datetime.now(timezone.utc) - end_time).total_seconds() >= self.run_end_grace_seconds
+        return (datetime.now(timezone.utc) - run_end_time).total_seconds() >= self.run_end_grace_seconds
 
     def _finalize(self, ctx):
         step2.finalize_cycle(
@@ -296,7 +296,7 @@ class LumisectionFileWatcherTrigger(BaseEventTrigger):
                     _watermark_delete(accessor, key, fallback)
                     return
                 # batch decision but nothing new to hand out yet -- keep polling
-            elif await asyncio.to_thread(self._run_ended_grace_expired, run_number):
+            elif self._run_ended_grace_expired(decision.run_end_time):
                 self.log.info(
                     f"[{self.calibration} run {run_number}] OMS-ended >= {self.run_end_grace_seconds}s ago "
                     "with nothing new -- writing runEnd.log, going idle"

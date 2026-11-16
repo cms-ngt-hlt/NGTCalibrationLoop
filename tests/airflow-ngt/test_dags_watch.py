@@ -382,6 +382,20 @@ def test_file_watcher_finalizes_when_oms_run_end_grace_expires(isolated_env, fak
     assert (ctx.working_dir / step2_lib.RUN_END_LOG_NAME).exists()
 
 
+def test_file_watcher_asks_oms_once_a_poll(isolated_env, fake_eos, monkeypatch):
+    """For both step2's run-ended check and the grace."""
+    now = datetime.now(timezone.utc)
+    omsapi.configure_runs([make_run(398601, start_time=now - timedelta(minutes=5), end_time=now, last_ls=100)])
+    step2_lib.find_new_run("EcalPedestals")
+    queries = []
+    query = omsapi.OMSAPI.query
+    monkeypatch.setattr(omsapi.OMSAPI, "query", lambda self, entity: queries.append(entity) or query(self, entity))
+    t = trig.LumisectionFileWatcherTrigger("EcalPedestals", poll_interval=60)  # one poll, then it sleeps
+
+    assert _drive(t, timeout=0.5) is None  # no files yet, and well within the grace: still polling
+    assert queries == ["runs"]
+
+
 def test_file_watcher_idle_when_no_active_run_dir(isolated_env):
     t = trig.LumisectionFileWatcherTrigger("EcalPedestals", poll_interval=0.01)
     t.asset_state_store = FakeAssetStateStore()

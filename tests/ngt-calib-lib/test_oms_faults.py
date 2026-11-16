@@ -76,7 +76,7 @@ def test_find_new_run_returns_none_on_malformed_json(isolated_env):
 def test_run_scoped_fault_never_matches_find_new_run(isolated_env):
     """find_new_run's own query never filters on run_number (it's searching
     FOR a run, not checking a known one) -- a run-scoped fault can only ever
-    match run_status/run_end_time, never this."""
+    match run_status, never this."""
     now = datetime.now(timezone.utc)
     omsapi.configure_runs([make_run(398600, start_time=now - timedelta(hours=1), end_time=None)])
     omsapi.set_failure("connection_error", run=398600)
@@ -94,19 +94,13 @@ def test_bool_true_fails_every_call_with_no_countdown(isolated_env):
             step2.find_new_run(CALIBRATION)
 
 
-# --- run_status / run_end_time: broad except Exception -----------------------------
+# --- run_status: broad except Exception ---------------------------------------------
 
 
 @pytest.mark.parametrize("mode", ["connection_error", "timeout", "malformed_json"])
 def test_run_status_swallows_and_falls_back(mode):
     omsapi.set_failure(mode)
     assert oms.run_status(398600) == oms.UNKNOWN_RUN
-
-
-@pytest.mark.parametrize("mode", ["connection_error", "timeout", "malformed_json"])
-def test_run_end_time_swallows_and_falls_back(mode):
-    omsapi.set_failure(mode)
-    assert oms.run_end_time(398600) is None
 
 
 def test_http_error_does_not_affect_run_status():

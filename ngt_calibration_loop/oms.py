@@ -71,26 +71,6 @@ def run_status(run_number):
     return status
 
 
-def run_end_time(run_number):
-    """Query OMS for a run's end_time, parsed to a datetime -- or None if the
-    run is still running, can't be found, or OMS is unreachable. The Airflow
-    file watcher's run-end grace period starts from it."""
-    omsapi = _client()
-    q = omsapi.query("runs")
-    q.filter("run_number", run_number)
-    try:
-        response = q.data().json()
-    except Exception as e:
-        logging.warning(f"OMS query for run {run_number}'s end_time failed: {e}.")
-        return None
-    if not response.get("data"):
-        return None
-    end_time_raw = response["data"][0]["attributes"].get("end_time")
-    if not end_time_raw:
-        return None
-    return datetime.fromisoformat(end_time_raw.replace("Z", "+00:00"))
-
-
 def find_new_run(  # pylint: disable=too-many-arguments
     calib_config, data_base_path, calibration_name, max_latch_time_hours, min_ls_to_process, *, skip=()
 ):
