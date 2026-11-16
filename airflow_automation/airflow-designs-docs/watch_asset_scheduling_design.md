@@ -281,7 +281,7 @@ the run watcher, `<working_dir>/_ngt_watch_emitted.log` for a file watcher — s
   `$NGT_DEV_HOME`, race. The
   same dedup is why replaying a scenario needs `reset-scenario` first -- a run's working dir, or
   its number in `seen_runs`, makes the watchers skip it; `airflow_demo.sh play` warns when it
-  finds either.
+  finds either -- or `--auto-numbering`, which plays it as runs this `$NGT_DEV_HOME` hasn't seen.
 - **Watchers only run while their consuming DAG is unpaused** (`dag_processing/collection.py`).
   Pausing `ngt_watch_*` stops all four watchers — which is also how you "leave it paused".
 - **Cold start.** A `schedule=[Asset(…)]` DAG is not schedulable until the asset first has an

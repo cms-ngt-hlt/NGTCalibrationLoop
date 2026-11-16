@@ -948,7 +948,10 @@ above). The player itself is the same engine-agnostic layer `seed-run`/`add-ls`/
 are -- it calls `scenario-player/seed.py`'s functions directly, not Airflow -- so the same
 scenario files play unchanged against both engines. `play` warns when the scenario's runs were
 already played against this instance (the watchers remember the run numbers they've handled, and
-ignore them); `reset-scenario` clears that.
+ignore them); `reset-scenario` clears that, and `--auto-numbering` plays the scenario as runs this
+instance hasn't seen. It counts what `$NGT_DEV_HOME` has seen, which `reset-scenario` clears
+together with the watchers' memory: wipe `$NGT_DEV_HOME` alone and the watchers may still skip
+the scenario's own numbers.
 
 TODO: the shipped `expect:` blocks allow a repeated final payload and uploads after it, for the FSM
 loops' end-of-run re-upload -- so against Airflow they also let through a DAG re-firing after the

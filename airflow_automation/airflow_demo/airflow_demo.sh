@@ -340,12 +340,13 @@ cmd_play() {
   # live_demo.sh's `play`, for Airflow: everything a scenario needs from a cold start, then the
   # scenario. Every argument goes to scenario_player.py untouched, and the ones that play nothing
   # skip the bring-up.
-  local arg scenario="" skip=0 views=0
+  local arg scenario="" skip=0 views=0 fresh=0
   for arg in "$@"; do
     if [ "$skip" = 1 ]; then skip=0; continue; fi
     case "$arg" in
       -h|--help|--dry-run|--only-list-calibrations) exec python3 "$PLAYER" "$@" ;;
       --monitor) views=1 ;;
+      --auto-numbering) fresh=1 ;;  # the player picks run numbers nothing here has seen
       --speed) skip=1 ;;  # its value isn't the scenario
       -*) ;;
       *) [ -n "$scenario" ] || scenario="$arg" ;;
@@ -368,7 +369,7 @@ cmd_play() {
   echo "Waiting for the triggerer to run the 4 watchers..."
   _wait_for_watch_design live
   echo
-  _warn_if_not_fresh "$scenario"
+  [ "$fresh" = 1 ] || _warn_if_not_fresh "$scenario"
   if [ "$views" = 0 ]; then
     python3 "$PLAYER" "$@"
     return
