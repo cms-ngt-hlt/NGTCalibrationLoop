@@ -204,16 +204,21 @@ Registered on each `ngt_watch_process_<cal>`'s `schedule=`. `run()` loops:
 
 `step2_express >> step3_alca >> step4_harvest >> step4_upload`, one input file end to end;
 Step 4 harvests/uploads every ALCARECO file accumulated for the run so far (`step4.py`'s own
-behaviour). The four callables are the shared
-`airflow_automation/airflow_dags/_process_tasks.py` ones, kept DAG-free so they stay
-independently unit-testable. They read `(run_number, file)` via
+behaviour). What each task does is one step of the library's `ngt_calibration_loop/run_step.py`,
+called through `_process_tasks.make_step_callable`, which reads `(run_number, file)` via
 `_process_tasks.run_and_file_from_context(context)` — from the triggering Asset event's `extra`,
 or from `dag_run.conf` for a deliberate manual re-run. `step2_express` additionally skips a file
 already in `allLSProcessed.log` (an Asset-triggered DagRun has no deterministic `run_id` for
-Airflow to reject a duplicate of — see §5). What each task does is one step of the library's
-`ngt_calibration_loop/run_step.py`. A step hands the next its result through a file in the run's
-working directory (`.ngt-results/`), not XCom, so a step can also run outside Airflow, in a pod of
-another image for instance. "Nothing to do" there becomes the task's skip.
+Airflow to reject a duplicate of — see §5). A step hands the next its result through a file in the run's
+working directory (`.ngt-results/`), not XCom, so a step can also run outside Airflow. "Nothing to do"
+there becomes the task's skip.
+
+Where the deployment gives a pod template (`NGT_STEP_POD_TEMPLATE`, the multi-pod chart's
+`values-step-pods.yaml`), steps 2 and 3 and the harvest each run in a pod of their own, built from
+it by a `KubernetesPodOperator`: `python3 -m ngt_calibration_loop.run_step <step> ...`, in another
+image if the template names one, such as a CMSSW one. Its exit code 99, nothing to do, is the
+task's skip. The upload stays a Python task. Harvests run one at a time per calibration
+(`max_active_tis_per_dag=1`): two over the same Step 3 outputs share a job directory.
 
 ## 4. `AssetStateStore` — what the watchers remember between restarts
 

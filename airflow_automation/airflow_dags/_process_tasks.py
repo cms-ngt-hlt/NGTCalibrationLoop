@@ -1,20 +1,9 @@
-"""Shared, DAG-free processing helpers for the Airflow DAG design that runs one
-input file through Step 2 -> Step 3 -> Step 4 (`ngt_dags_watch.py`).
+"""What the process DAGs' tasks call (`ngt_dags_watch.py`), and the retry settings and constants the DAGs share: in a
+module of its own, unit-testable without parsing a DAG (tests/airflow-ngt/test_dags_watch.py). What each step does is
+the library's (`ngt_calibration_loop/run_step.py`, which also runs it outside Airflow): a task here only finds its DAG
+run's file and turns "nothing to do" into a skip.
 
-This module holds the per-step `python_callable` factories and the
-retry-kwargs/constants the DAGs use, kept out of any DAG file so the per-task
-logic stays independently unit-testable (see
-`tests/airflow-ngt/test_dags_watch.py`) and reusable by a future DAG design
-without duplication. What each step does is the library's
-(`ngt_calibration_loop/run_step.py`, which also runs it outside Airflow): the
-callables here only find the DAG run's file and turn "nothing to do" into a skip.
-
-It deliberately defines **no DAGs** -- so a DAG file can
-`from airflow_dags._process_tasks import ...` without Airflow's DagBag
-double-bagging that file's own DAGs (which is exactly what a plain
-`import airflow_dags.<other_dag_module>` from a DAG file caused). See
-`ngt_dags_watch.py`'s module docstring for the design-level explanation of what
-each step callable does and why Step 4 is the "reprocess everything" exception.
+It defines no DAGs, so that a DAG file can import it without Airflow's DagBag collecting that file's DAGs twice.
 """
 
 import os
@@ -25,15 +14,9 @@ from airflow.sdk.exceptions import AirflowSkipException
 from airflow_dags.triggers import DEFAULT_RUN_END_GRACE_SECONDS
 from ngt_calibration_loop import run_step
 
-CALIBRATIONS = ("SiStripBad", "EcalPedestals", "BeamSpot")
-
 FILE_POLL_INTERVAL_SECONDS = float(os.environ.get("NGT_FILE_POLL_SECONDS", 5))
-# How long a file watcher keeps waiting after OMS reports a run has ended before
-# giving up -- see triggers.LumisectionFileWatcherTrigger's docstring for why
-# this is a separate, run-end-relative timer from step2's own
-# (run-start-relative) max_latch_time_hours.
-# airflow_automation/airflow_demo/airflow_env.sh overrides it to something short
-# for the live-test setup.
+# How long a file watcher keeps waiting once OMS says its run has ended: run-end relative, unlike step2's
+# max_latch_time_hours (triggers.LumisectionFileWatcherTrigger). airflow_env.sh makes it short for the live tests.
 RUN_END_GRACE_SECONDS = float(
     os.environ.get("NGT_RUN_END_GRACE_SECONDS", DEFAULT_RUN_END_GRACE_SECONDS)
 )
@@ -59,75 +42,46 @@ PRIME_RETRY_KWARGS = dict(
 )
 
 
-def run_and_file_from_context(context):
-    """Return ``(run_number, file_path)`` for a per-file process task, from
-    whichever of the two sources is present:
-
-    * the triggering Asset event's ``extra`` -- the normal path for
-      ``ngt_dags_watch.py``, whose ``ngt_watch_process_<cal>`` DAGs are
-      ``schedule=[Asset("ngt://files/<cal>")]`` and get
-      ``{"run_number", "file"}`` from ``LumisectionFileWatcherTrigger``;
-    * ``dag_run.conf`` -- a manual/API-triggered run carrying
-      ``conf={"run_number", "file"}``, which takes precedence so a single file
-      can be deliberately re-processed without waiting for a watcher event.
-
-    Raises ``AirflowSkipException`` if neither is present (e.g. a bare manual
-    trigger) -- there is nothing for a per-file task to act on."""
-    dag_run = context.get("dag_run")
-    conf = getattr(dag_run, "conf", None) or {}
-    if "file" in conf and "run_number" in conf:
-        return str(conf["run_number"]), str(conf["file"])
-
+def latest_event_payload(context):
+    """The payload of the newest Asset event that triggered this DAG run, {} if none did. A watcher's TriggerEvent
+    payload lands under the event's extra["payload"] (Trigger.submit_event)."""
     events_by_asset = context.get("triggering_asset_events") or {}
     all_events = [event for events in events_by_asset.values() for event in events]
     if not all_events:
-        raise AirflowSkipException("no dag_run.conf and no triggering Asset event -- nothing to process")
+        return {}
 
     def _ts(event):
         return getattr(event, "timestamp", None) or datetime.min.replace(tzinfo=timezone.utc)
 
     extra = dict(getattr(max(all_events, key=_ts), "extra", None) or {})
-    if "file" not in extra and isinstance(extra.get("payload"), dict):  # watcher-wrapped shape
-        extra = extra["payload"]
-    return str(extra["run_number"]), str(extra["file"])
+    return extra["payload"] if isinstance(extra.get("payload"), dict) else extra
 
 
-# --- processing DAG task callables (run per input file) ------------------------------
+def run_and_file_from_context(context):
+    """``(run_number, file_path)`` for a per-file process task: from ``dag_run.conf`` if it has both, so that one file
+    can be re-processed by hand, else from the triggering Asset event, which LumisectionFileWatcherTrigger gives
+    ``{"run_number", "file"}``. With neither (a bare manual trigger), there's nothing to act on: a skip."""
+    dag_run = context.get("dag_run")
+    conf = getattr(dag_run, "conf", None) or {}
+    if "file" in conf and "run_number" in conf:
+        return str(conf["run_number"]), str(conf["file"])
+
+    payload = latest_event_payload(context)
+    if not payload:
+        raise AirflowSkipException("no dag_run.conf and no triggering Asset event -- nothing to process")
+    return str(payload["run_number"]), str(payload["file"])
 
 
-def _call_step(step, calibration, context):
-    """Run one of the library's steps (ngt_calibration_loop.run_step) for this DAG run's file. Its result, which it
-    also leaves on disk for the next step, becomes the task's return value; nothing to do becomes a skip."""
-    run_number, file_path = run_and_file_from_context(context)
-    try:
-        return step(calibration, run_number, file_path)
-    except run_step.NothingToDo as exc:
-        raise AirflowSkipException(str(exc)) from exc
+def make_step_callable(step, calibration):
+    """The python_callable of the process DAGs' task `step`, one of run_step.STEPS: the library's step for this DAG
+    run's file. Its result, which it also leaves on disk for the next step, becomes the task's return value; nothing
+    to do becomes a skip."""
 
+    def _call_step(**context):
+        run_number, file_path = run_and_file_from_context(context)
+        try:
+            return run_step.STEPS[step](calibration, run_number, file_path)
+        except run_step.NothingToDo as exc:
+            raise AirflowSkipException(str(exc)) from exc
 
-def make_step2_express_callable(calibration):
-    def _step2_express(**context):
-        return _call_step(run_step.step2_express, calibration, context)
-
-    return _step2_express
-
-
-def make_step3_alca_callable(calibration):
-    def _step3_alca(**context):
-        return _call_step(run_step.step3_alca, calibration, context)
-
-    return _step3_alca
-
-
-def make_step4_harvest_callable(calibration):
-    def _step4_harvest(**context):
-        return _call_step(run_step.step4_harvest, calibration, context)
-
-    return _step4_harvest
-
-
-def make_step4_upload_callable(calibration):
-    def _step4_upload(**context):
-        return _call_step(run_step.step4_upload, calibration, context)
-
-    return _step4_upload
+    return _call_step

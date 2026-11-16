@@ -1,54 +1,31 @@
-"""Airflow DAG design for the NGT calibration loop: a fully
-**event-driven, all-static-asset** variant -- no cron/polling DAGs at all, no
-dynamically-named assets. Built from the exact same unmodified
-ngt_calibration_loop libraries and the same fake OMS/EOS/CMSSW live-test
-setup the project's pytest suite and live demo already used. Full writeup,
-including an overview of the Airflow 3 Asset machinery this is built on and
-why per-run assets are not an option: watch_asset_scheduling_design.md.
+"""Airflow DAG design for the NGT calibration loop: event-driven, every Asset static, no cron DAG. The full write-up,
+with the Airflow 3 Asset machinery it's built on and why per-run assets aren't an option:
+watch_asset_scheduling_design.md.
 
-Four static Assets, four AssetWatchers, four DAGs, zero cron:
+Four static Assets, four AssetWatchers, four DAGs:
 
-- Asset("ngt://runs")  with  AssetWatcher(RunWatcherTrigger) -- the triggerer
-  runs RunWatcherTrigger continuously (while ngt_watch_run_primer is
-  unpaused): it polls OMS for a new PROTONS/collisions run (calibration-
-  agnostic -- the filltype/l1hltmode filter is identical across all three
-  calibration YAMLs) and yields one TriggerEvent per genuinely-new run,
-  updating Asset("ngt://runs"). See triggers.RunWatcherTrigger.
+- Asset("ngt://runs") with AssetWatcher(RunWatcherTrigger): polls OMS for a new collisions run, the same query for
+  every calibration, and yields one event per new run.
 
-- ngt_watch_run_primer  --  schedule=[Asset("ngt://runs")]. One task: calls
-  step2.find_new_run(calibration) for each of the three calibrations
-  (unchanged, idempotent) -- which creates DATA_BASE_PATH/<cal>/run<N>/ +
-  runStart.log. That on-disk state is what the file watchers gate on, so a
-  run-asset update is what "starts" per-calibration file watching (the
-  watchers themselves are always running -- an AssetWatcher can't be spawned
-  by an event -- they're just idle until a run dir appears). Retried on failure
-  (_process_tasks.PRIME_RETRY_KWARGS): find_new_run raises during an OMS outage,
-  and the run watcher won't announce the same run twice.
+- ngt_watch_run_primer, schedule=[Asset("ngt://runs")]: step2.find_new_run for each calibration, which creates
+  DATA_BASE_PATH/<cal>/run<N>/runStart.log. That directory is what sets the file watchers to work: an AssetWatcher
+  can't be started by an event, so they always run, idle until a run directory appears. Retried
+  (_process_tasks.PRIME_RETRY_KWARGS): find_new_run raises during an OMS outage, and the run watcher won't announce
+  the run again.
 
-- Asset("ngt://files/<cal>")  with  AssetWatcher(LumisectionFileWatcherTrigger)
-  x3 -- each watches its calibration's currently-active run dir (newest
-  run*/ with runStart.log and no runEnd.log) for new raw input files, and
-  yields one TriggerEvent **per file** (reusing step2.check_ls_for_processing
-  unchanged), updating Asset("ngt://files/<cal>"). On the run ending it writes
-  runEnd.log (step2.finalize_cycle) and goes idle. Files already handed out
-  are remembered in the Asset's AssetStateStore (see the trigger's docstring).
+- Asset("ngt://files/<cal>") with AssetWatcher(LumisectionFileWatcherTrigger), x3: watches its calibration's active
+  run (the newest run directory with runStart.log and no runEnd.log) through step2.check_ls_for_processing, and
+  yields one event per new input file. Once the run is over it writes runEnd.log and goes idle.
 
-- ngt_watch_process_<cal>  --  schedule=[Asset("ngt://files/<cal>")] x3. Runs
-  the one file from the triggering Asset event through
-  step2_express >> step3_alca >> step4_harvest >> step4_upload. The step
-  callables are the shared airflow_automation/airflow_dags/_process_tasks.py
-  ones, which read (run_number, file) from the triggering Asset event -- or,
-  for a deliberate manual re-run, from dag_run.conf -- via
-  _process_tasks.run_and_file_from_context.
+- ngt_watch_process_<cal>, schedule=[Asset("ngt://files/<cal>")], x3: the event's file through step2_express >>
+  step3_alca >> step4_harvest >> step4_upload, each the library's step (_process_tasks.make_step_callable), or, with a
+  pod template, steps 2, 3 and the harvest in pods of their own (_step_task).
 
-Needs the `airflow triggerer` process running (it hosts the watchers).
-AssetWatchers only run while their consuming DAG is unpaused -- pausing
-ngt_watch_* stops all four watchers.
+The watchers run in the triggerer, and only while their DAG is unpaused.
 """
 
 import logging
 import os
-from datetime import datetime, timezone
 
 import yaml
 from airflow.providers.standard.operators.python import PythonOperator
@@ -58,16 +35,11 @@ from airflow_dags import _process_tasks as pp
 from airflow_dags import triggers
 from ngt_calibration_loop import run_step, step2
 
-CALIBRATIONS = pp.CALIBRATIONS
+CALIBRATIONS = triggers.CALIBRATIONS
 
 RUN_PRIMER_DAG_ID = "ngt_watch_run_primer"
 # More than a run's files ever in flight at once (see _build_process_dag).
 PROCESS_MAX_ACTIVE_RUNS = 1000
-
-# Env-overridable poll/grace knobs (airflow_automation/airflow_demo/airflow_env.sh
-# sets short values for the live-test setup).
-_WATCH_POLL_SECONDS = pp.FILE_POLL_INTERVAL_SECONDS
-_RUN_END_GRACE_SECONDS = pp.RUN_END_GRACE_SECONDS
 
 # Steps 2, 3 and 4's harvest run in the worker, as the library's step runner, unless the deployment gives a pod
 # template: the YAML of a Pod, in NGT_STEP_POD_TEMPLATE (multipod-helm's values-step-pods.yaml). Then each runs in a
@@ -85,7 +57,9 @@ def _process_dag_id(calibration):
 RUNS_ASSET = Asset(
     name=triggers.RUNS_ASSET_NAME,
     uri=triggers.RUNS_ASSET_URI,
-    watchers=[AssetWatcher(name="ngt_run_watch", trigger=triggers.RunWatcherTrigger(poll_interval=_WATCH_POLL_SECONDS))],
+    watchers=[
+        AssetWatcher(name="ngt_run_watch", trigger=triggers.RunWatcherTrigger(poll_interval=pp.FILE_POLL_INTERVAL_SECONDS))
+    ],
 )
 
 FILE_ASSETS = {
@@ -96,7 +70,9 @@ FILE_ASSETS = {
             AssetWatcher(
                 name=f"ngt_{calibration.lower()}_file_watch",
                 trigger=triggers.LumisectionFileWatcherTrigger(
-                    calibration, poll_interval=_WATCH_POLL_SECONDS, run_end_grace_seconds=_RUN_END_GRACE_SECONDS
+                    calibration,
+                    poll_interval=pp.FILE_POLL_INTERVAL_SECONDS,
+                    run_end_grace_seconds=pp.RUN_END_GRACE_SECONDS,
                 ),
             )
         ],
@@ -108,31 +84,12 @@ FILE_ASSETS = {
 # --- run primer DAG task -----------------------------------------------------------
 
 
-def _latest_triggering_event_payload(context):
-    """`extra` (unwrapped) of the most recent Asset event that triggered this
-    DagRun -- the watcher's TriggerEvent payload lands under
-    `extra["payload"]` (Trigger.submit_event wraps it)."""
-    events_by_asset = context.get("triggering_asset_events") or {}
-    all_events = [event for events in events_by_asset.values() for event in events]
-    if not all_events:
-        return {}
-
-    def _ts(event):
-        return getattr(event, "timestamp", None) or datetime.min.replace(tzinfo=timezone.utc)
-
-    extra = dict(getattr(max(all_events, key=_ts), "extra", None) or {})
-    if "run_number" not in extra and isinstance(extra.get("payload"), dict):
-        extra = extra["payload"]
-    return extra
-
-
 def _prime_run(**context):
-    payload = _latest_triggering_event_payload(context)
-    announced_run = payload.get("run_number")
+    announced_run = pp.latest_event_payload(context).get("run_number")
 
     created = []
     for calibration in CALIBRATIONS:
-        latched = step2.find_new_run(calibration)  # UNCHANGED -- creates <cal>/run<N>/runStart.log, or None if present
+        latched = step2.find_new_run(calibration)  # None if the run's directory is already there
         if latched is not None:
             created.append((calibration, latched))
 
@@ -168,10 +125,10 @@ def _run_and_file(dag_run, triggering_asset_events):
     return pp.run_and_file_from_context({"dag_run": dag_run, "triggering_asset_events": triggering_asset_events})
 
 
-def _step_task(calibration, task_id, make_callable, **kwargs):
+def _step_task(calibration, task_id, **kwargs):
     if STEP_POD_TEMPLATE is None:
         return PythonOperator(
-            task_id=task_id, python_callable=make_callable(calibration), **pp.LAUNCH_RETRY_KWARGS, **kwargs
+            task_id=task_id, python_callable=pp.make_step_callable(task_id, calibration), **pp.LAUNCH_RETRY_KWARGS, **kwargs
         )
 
     # Only where pods are wanted: elsewhere the image needn't have Airflow's Kubernetes provider.
@@ -219,17 +176,17 @@ def _build_process_dag(calibration):
         tags=["ngt", "watch", "process", calibration],
         user_defined_macros={"ngt_run_and_file": _run_and_file},
     ) as dag:
-        step2_express = _step_task(calibration, "step2_express", pp.make_step2_express_callable)
-        step3_alca = _step_task(calibration, "step3_alca", pp.make_step3_alca_callable)
+        step2_express = _step_task(calibration, "step2_express")
+        step3_alca = _step_task(calibration, "step3_alca")
         # One harvest at a time per calibration: two that see the same Step 3 outputs share a job directory (step4.py
         # names it after them), and at once they'd write the same payload file. One file per lumisection ends several
         # Step 3s within seconds of each other (daq-dev, 2026-11-15).
-        step4_harvest = _step_task(
-            calibration, "step4_harvest", pp.make_step4_harvest_callable, max_active_tis_per_dag=1
-        )
+        step4_harvest = _step_task(calibration, "step4_harvest", max_active_tis_per_dag=1)
         # The fake conditions DB is the Airflow image's, and a real upload goes nowhere from a cluster: in the worker.
         step4_upload = PythonOperator(
-            task_id="step4_upload", python_callable=pp.make_step4_upload_callable(calibration), **pp.UPLOAD_RETRY_KWARGS
+            task_id="step4_upload",
+            python_callable=pp.make_step_callable("step4_upload", calibration),
+            **pp.UPLOAD_RETRY_KWARGS,
         )
         step2_express >> step3_alca >> step4_harvest >> step4_upload
     return dag

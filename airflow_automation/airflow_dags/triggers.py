@@ -26,10 +26,11 @@ from ngt_calibration_loop import config, oms, step2
 # sets a short one for the live-test setup).
 DEFAULT_RUN_END_GRACE_SECONDS = 30 * 60
 
+CALIBRATIONS = ("SiStripBad", "EcalPedestals", "BeamSpot")
+
 # ngt_dags_watch.py's 4 static assets. Names are slugs (Airflow validates
 # them); the human-facing identity is the URI. Kept here so the watcher
 # triggers below and the DAG file agree on exactly one spelling.
-_WATCH_CALIBRATIONS = ("SiStripBad", "EcalPedestals", "BeamSpot")
 RUNS_ASSET_NAME, RUNS_ASSET_URI = "ngt_runs", "ngt://runs"
 
 
@@ -122,13 +123,13 @@ class RunWatcherTrigger(BaseEventTrigger):
 
     def _find_run(self):
         ngt_params = config.load_ngt_parameters()
-        calib_config = config.load_calibration_config(_WATCH_CALIBRATIONS[0])
+        calib_config = config.load_calibration_config(CALIBRATIONS[0])
         data_base_path = ngt_params.get("DATA_BASE_PATH", "/data/ngt")
         s2 = calib_config["step_2_config"]
         return oms.find_new_run(
             calib_config,
             data_base_path,
-            _WATCH_CALIBRATIONS[0],
+            CALIBRATIONS[0],
             max_latch_time_hours=s2.get("maxLatchTimeHours", step2.DEFAULT_MAX_LATCH_TIME_HOURS),
             min_ls_to_process=s2["minLsToProcess"],
         )

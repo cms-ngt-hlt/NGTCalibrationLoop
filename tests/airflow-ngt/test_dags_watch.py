@@ -446,21 +446,20 @@ def test_watch_process_chain_runs_one_file_from_an_asset_event(isolated_env, fak
     fake_eos.add_file(input_file, run_number=398601, ls_numbers=[51])
 
     context = {
-        "ti": _FakeTI(),
         "triggering_asset_events": make_triggering({"run_number": "398601", "file": input_file}),
     }
 
-    step2_output = pp.make_step2_express_callable("EcalPedestals")(**context)["step2_output"]
+    step2_output = pp.make_step_callable("step2_express", "EcalPedestals")(**context)["step2_output"]
     assert len(job_runner) == 1
     Path(step2_output).write_bytes(b"(FAKE) RECO output\n")
 
-    pp.make_step3_alca_callable("EcalPedestals")(**context)
+    pp.make_step_callable("step3_alca", "EcalPedestals")(**context)
     alca_job_dir = next(p for p in ctx2.working_dir.iterdir() if p.name.startswith("alcaPromptJob_"))
     (alca_job_dir / "ecalPedsStep3_job.txt").touch()
     (alca_job_dir / "PromptCalibProdEcalPedestals.root").write_bytes(b"(FAKE) ALCARECO output\n")
 
-    pp.make_step4_harvest_callable("EcalPedestals")(**context)
-    pp.make_step4_upload_callable("EcalPedestals")(**context)
+    pp.make_step_callable("step4_harvest", "EcalPedestals")(**context)
+    pp.make_step_callable("step4_upload", "EcalPedestals")(**context)
     assert len(job_runner) == 4
     assert job_runner[-1]["script_name"] == "UPLOAD.sh"
     assert (ctx2.working_dir / step2_lib.PROCESSED_LOG_NAME).exists()
@@ -473,11 +472,10 @@ def test_watch_process_step2_skips_an_already_processed_file(isolated_env, fake_
     (ctx2.working_dir / step2_lib.PROCESSED_LOG_NAME).write_text(str(Path(input_file)) + "\n", encoding="utf-8")
 
     context = {
-        "ti": _FakeTI(),
         "triggering_asset_events": make_triggering({"run_number": "398601", "file": input_file}),
     }
     with pytest.raises(AirflowSkipException):
-        pp.make_step2_express_callable("EcalPedestals")(**context)
+        pp.make_step_callable("step2_express", "EcalPedestals")(**context)
     assert len(job_runner) == 0
 
 
@@ -504,11 +502,10 @@ def test_step4_upload_uploads_the_job_the_harvest_produced_not_a_recomputed_one(
     ctx2 = _seed_run("EcalPedestals", 398601)
     _make_alca_output(ctx2.working_dir, "alcaPromptJob_aaaaaaaaaa")
     context = {
-        "ti": _FakeTI(),
         "triggering_asset_events": make_triggering({"run_number": "398601", "file": "irrelevant"}),
     }
 
-    pp.make_step4_harvest_callable("EcalPedestals")(**context)
+    pp.make_step_callable("step4_harvest", "EcalPedestals")(**context)
     harvest_dir = job_runner[-1]["cwd"]
     assert job_runner[-1]["script_name"] == "HARVESTING.sh"
 
@@ -516,7 +513,7 @@ def test_step4_upload_uploads_the_job_the_harvest_produced_not_a_recomputed_one(
     # is what used to move the upload onto a different job directory.
     _make_alca_output(ctx2.working_dir, "alcaPromptJob_bbbbbbbbbb")
 
-    pp.make_step4_upload_callable("EcalPedestals")(**context)
+    pp.make_step_callable("step4_upload", "EcalPedestals")(**context)
 
     assert job_runner[-1]["script_name"] == "UPLOAD.sh"
     assert job_runner[-1]["cwd"] == harvest_dir, (
@@ -530,12 +527,11 @@ def test_step4_upload_skips_when_the_harvest_recorded_nothing(isolated_env, job_
     ctx2 = _seed_run("EcalPedestals", 398601)
     _make_alca_output(ctx2.working_dir, "alcaPromptJob_cccccccccc")
     context = {
-        "ti": _FakeTI(),
         "triggering_asset_events": make_triggering({"run_number": "398601", "file": "irrelevant"}),
     }
 
     with pytest.raises(AirflowSkipException):
-        pp.make_step4_upload_callable("EcalPedestals")(**context)
+        pp.make_step_callable("step4_upload", "EcalPedestals")(**context)
     assert len(job_runner) == 0
 
 
@@ -543,19 +539,7 @@ def test_step4_harvest_skips_when_nothing_new(isolated_env):
     run_dir = isolated_env.data_dir / "EcalPedestals" / "run398601"
     run_dir.mkdir(parents=True)
     context = {
-        "ti": _FakeTI(),
         "triggering_asset_events": make_triggering({"run_number": "398601", "file": "irrelevant"}),
     }
     with pytest.raises(AirflowSkipException):
-        pp.make_step4_harvest_callable("EcalPedestals")(**context)
-
-
-class _FakeTI:
-    def __init__(self):
-        self._d = {}
-
-    def xcom_push(self, key, value):
-        self._d[key] = value
-
-    def xcom_pull(self, task_ids=None, key=None):
-        return self._d.get(key)
+        pp.make_step_callable("step4_harvest", "EcalPedestals")(**context)
