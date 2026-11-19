@@ -19,7 +19,7 @@ spec:
       buildArgs:
         - name: AIRFLOW_BASE_IMAGE
           # CERN's pull-through cache of Docker Hub, which rate-limits a cluster's shared addresses.
-          value: registry.cern.ch/docker.io/apache/airflow:slim-3.3.1-python3.12
+          value: registry.cern.ch/docker.io/apache/airflow:slim-3.4.0-python3.12
   output:
     to:
       kind: ImageStreamTag
