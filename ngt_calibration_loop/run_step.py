@@ -1,4 +1,4 @@
-"""One step of the per-file pipeline as one call: prepare, run the job script, finalize.
+"""One step of the pipeline as one call: prepare, run the job script, finalize.
 
 The Airflow DAG design (airflow_automation/airflow_dags/ngt_dags_watch.py) runs every input file through Step 2,
 Step 3, Step 4's harvest and Step 4's upload, one task each. What each of those does -- rebuild the run's context
@@ -13,6 +13,13 @@ needs no channel back to Airflow. Each step removes its own previous result befo
 ever reads what this pass produced. A step that finds nothing to do raises NothingToDo, which the command line
 reports as exit code 99 and the DAGs turn into a skip: so does a harvest whose harvester wrote no payload, too few
 entries so far.
+
+Step 4 also runs as the batches the harvest planner plans (harvest_plan.py), one job directory each: harvest_batch
+harvests one, and upload_batch uploads its payload (`... harvest_batch --calibration ... --run ... --batch <job dir>`).
+They record their outcome in the job directory itself, result.json and uploaded.json, and once it's there they return
+it rather than run again, so that a retry after a pod finished does nothing twice. A harvest without a payload is an
+outcome like any other there, not nothing to do. mark_file_done tells the planner that a file's pass through the
+steps is over.
 """
 
 import argparse
@@ -22,9 +29,9 @@ import logging
 import sys
 from pathlib import Path
 
-from . import step2, step3, step4
+from . import harvest_plan, lineage, step2, step3, step4
 
-RESULTS_DIR_NAME = ".ngt-results"
+RESULTS_DIR_NAME = harvest_plan.RESULTS_DIR_NAME
 EXIT_NOTHING_TO_DO = 99
 
 
@@ -32,9 +39,13 @@ class NothingToDo(Exception):
     """The step has nothing to do for this file: already processed, its input gone, nothing new to harvest."""
 
 
+class BatchMismatchError(RuntimeError):
+    """Step 4 would harvest a planned batch's files in another job directory than the one planned: one of them is
+    gone, or its lineage changed since."""
+
+
 def result_path(working_dir, step, file_path):
-    key = hashlib.sha1(str(file_path).encode("utf-8")).hexdigest()[:12]
-    return Path(working_dir) / RESULTS_DIR_NAME / f"{step}-{key}.json"
+    return Path(working_dir) / RESULTS_DIR_NAME / f"{step}-{harvest_plan.file_key(file_path)}.json"
 
 
 def read_result(working_dir, step, file_path):
@@ -137,34 +148,148 @@ def step4_upload(calibration, run_number, file_path):
     return _write_result(ctx.working_dir, "step4_upload", file_path, {"payload": str(job.job_dir / job.final_db_name)})
 
 
+def harvest_batch(calibration, run_number, job_dir):
+    """Step 4's harvest of one batch the planner planned (harvest_plan.plan_calibration): its files, in its job
+    directory. Returns its result.json: the payload with its sha256 and the LS its lineage says it holds, or no
+    payload, if the harvester found too little. Once that's there, it's returned as it is, without a second harvest.
+    Each harvest that starts is counted (started.json), for the planner's MAX_ATTEMPTS. A failed job raises
+    shell.JobScriptFailedError, so that the task is retried."""
+    job_dir = Path(job_dir)
+    record = harvest_plan.read_record(job_dir)
+    if record is None:
+        raise FileNotFoundError(f"{job_dir / harvest_plan.BATCH_FILE} doesn't exist: no batch was planned there")
+    if record.result is not None:
+        return dict(record.result)
+    if record.failed:
+        raise NothingToDo(f"{job_dir.name} was given up after {record.attempts} attempts")
+
+    ctx = step4.build_run_context(calibration, str(run_number))
+    _check_batch(ctx, record)
+    harvest_plan.record_harvest_start(job_dir)
+    job = _prepare_batch(ctx, record)
+    window = f"LS {record.window.start}-{record.window.end}"
+    try:
+        step4.run_harvesting_job(job)
+    except step4.NoPayload as exc:
+        logging.info(f"[{calibration} run {run_number}] Step 4 harvested {window}, without a payload: {exc}")
+        return harvest_plan.write_result(job_dir, None, None, job.lumisections or ())
+
+    payload = job.job_dir / job.final_db_name
+    lumisections = (lineage.read(payload) or {}).get("lumisections", [])
+    logging.info(f"[{calibration} run {run_number}] Step 4 harvested {window} from {len(job.input_files)} file(s)")
+    return harvest_plan.write_result(job_dir, payload, _sha256(payload), lumisections)
+
+
+def _check_batch(ctx, record):
+    """Before anything is written: NothingToDo if the batch's files are all gone; BatchMismatchError if Step 4 would
+    harvest them in another directory, where preparing it would write over another batch's harvest."""
+    found = step4.harvest_job_dir(ctx, {Path(path) for path in record.files})
+    if found is None:
+        raise NothingToDo(f"the input files of {record.job_dir.name} are gone")
+
+    job_dir, input_files, _ = found
+    if job_dir.resolve() != record.job_dir.resolve():
+        raise BatchMismatchError(
+            f"{record.job_dir} was planned for {len(record.files)} file(s), but Step 4 would harvest "
+            f"{len(input_files)} in {job_dir.name}: one is gone, or its lineage changed")
+
+
+def _prepare_batch(ctx, record):
+    """The batch's harvest, prepared in its job directory (_check_batch has made sure it's its own), with the since
+    its calibration's upload policy gives it."""
+    upload_policy = harvest_plan.upload_policy_from_config(ctx.calib_config)
+    since = harvest_plan.since_for(ctx.calibration_name, int(ctx.run_number), upload_policy, record.window.start)
+    return step4.prepare_harvesting_job(ctx, {Path(path) for path in record.files}, since=since)
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as payload:
+        for block in iter(lambda: payload.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def upload_batch(calibration, run_number, job_dir):
+    """Upload a harvested batch's payload, if it's still one to upload: harvest_plan.upload_allowed asks again just
+    before the upload command, so that a retry a newer payload overtook, an old task cleared by hand, or a payload
+    whose uploads were given up, uploads nothing (NothingToDo). The payload goes as its harvest left it. A failed
+    upload, however it failed (its command, or the task's timeout while it hung), is counted (upload_failures.json)
+    and raises, so that the task is retried. Returns uploaded.json; once that's there, it's returned as it is, without
+    a second upload."""
+    job_dir = Path(job_dir)
+    record = harvest_plan.read_record(job_dir)
+    if record is not None and record.uploaded is not None:
+        return dict(record.uploaded)
+
+    ctx = step4.build_run_context(calibration, str(run_number))
+    upload_policy = harvest_plan.upload_policy_from_config(ctx.calib_config)
+    state = harvest_plan.gather_run_state(calibration, run_number)
+    if not harvest_plan.upload_allowed(state, job_dir, upload_policy):
+        raise NothingToDo(f"{job_dir.name} has no payload to upload now: none was made, a newer one supersedes it, "
+                          "or it adds nothing to the last upload")
+
+    try:
+        step4.upload_harvested(ctx, job_dir)
+    except BaseException as exc:  # Airflow's timeout is a BaseException
+        harvest_plan.record_upload_failure(job_dir, exc)
+        raise
+    since = harvest_plan.since_for(calibration, int(run_number), upload_policy, record.window.start)
+    logging.info(f"[{calibration} run {run_number}] Step 4 uploaded {record.payload}, since {since}")
+    return harvest_plan.write_uploaded(job_dir, since, record.sha256)
+
+
+def mark_file_done(calibration, run_number, file_path, status):
+    """Record that one input file's pass through the steps is over, as `status` says it went ("ok", "failed" or
+    "skipped"). Until then the harvest planner counts it as in flight, and its run as not over yet."""
+    return harvest_plan.write_done_marker(harvest_plan.run_dir(calibration, run_number), file_path, status)
+
+
+# The per-file steps, given an input file.
 STEPS = {
     "step2_express": step2_express,
     "step3_alca": step3_alca,
     "step4_harvest": step4_harvest,
     "step4_upload": step4_upload,
 }
+# Step 4's planned batches, given a batch's job directory.
+BATCH_STEPS = {
+    "harvest_batch": harvest_batch,
+    "upload_batch": upload_batch,
+}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="python3 -m ngt_calibration_loop.run_step",
-        description="Run one step of the per-file pipeline. Exit 0: done (its result is printed); "
-        f"{EXIT_NOTHING_TO_DO}: nothing to do; anything else: it failed.",
+        description="Run one step, of the per-file pipeline for an input file, or of Step 4 for a planned batch. "
+        f"Exit 0: done (its result is printed); {EXIT_NOTHING_TO_DO}: nothing to do; anything else: it failed.",
     )
-    parser.add_argument("step", choices=list(STEPS))
-    parser.add_argument("--calibration", required=True)
-    parser.add_argument("--run", required=True, dest="run_number")
-    parser.add_argument("--file", required=True, dest="file_path", help="the input file this pass is for")
+    steps = parser.add_subparsers(dest="step", required=True)
+    for step in STEPS:
+        _add_step(steps, step, "--file", "file_path", "the input file this pass is for")
+    for step in BATCH_STEPS:
+        _add_step(steps, step, "--batch", "job_dir", "the batch's job directory, as harvest_plan planned it")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
     try:
-        result = STEPS[args.step](args.calibration, args.run_number, args.file_path)
+        if args.step in STEPS:
+            result = STEPS[args.step](args.calibration, args.run_number, args.file_path)
+        else:
+            result = BATCH_STEPS[args.step](args.calibration, args.run_number, args.job_dir)
     except NothingToDo as exc:
         print(f"nothing to do: {exc}", file=sys.stderr)
         return EXIT_NOTHING_TO_DO
     print(json.dumps(result, sort_keys=True))
     return 0
+
+
+def _add_step(steps, step, option, dest, what):
+    parser = steps.add_parser(step)
+    parser.add_argument("--calibration", required=True)
+    parser.add_argument("--run", required=True, dest="run_number")
+    parser.add_argument(option, required=True, dest=dest, help=what)
 
 
 if __name__ == "__main__":

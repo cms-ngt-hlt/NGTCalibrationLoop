@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from . import config, lineage, shell
+from . import config, harvest_plan, lineage, shell
 
 MINIMUM_FILES_PER_BATCH = 1
 # Overridable per calibration (step_4_config.timeoutSeconds) -- see
@@ -45,6 +45,8 @@ NO_PAYLOAD_EXIT_CODE = 3
 # ngtParameters.jsn's UPLOAD_COMMAND, by default whichever uploadConditions.py PATH finds. A test setup gives its
 # stand-in's absolute path: where CMSSW is real, a cmsenv puts the release's own first on PATH.
 DEFAULT_UPLOAD_COMMAND = "uploadConditions.py"
+# prepare_harvesting_job's since when it's given none: the run's, see there.
+_RUN_SINCE = object()
 
 
 class NoPayload(Exception):
@@ -134,16 +136,8 @@ def load_already_processed(working_dir):
 
 
 def _available_files(ctx: RunContext):
-    conf = ctx.calib_config["step_4_config"]
-    control_name = conf["step_3_witness_suffix"]
-    target_name = conf["step_3_root_filename"]
-
-    control_files = {str(p) for p in Path(ctx.working_dir).rglob(control_name)}
-    changed = {
-        (s[: -len(control_name)] + target_name if s.endswith(control_name) else s)
-        for s in control_files
-    }
-    return {Path(s) for s in changed}
+    """The run's Step 3 outputs, by their witness files: harvest_plan's scan, which its planner shares."""
+    return harvest_plan.step3_outputs(ctx.working_dir, ctx.calib_config)
 
 
 def check_files_for_processing(ctx: RunContext):
@@ -168,17 +162,30 @@ def check_files_for_processing(ctx: RunContext):
     return CycleDecision(action="final", files_to_process=files_to_process)
 
 
-def prepare_harvesting_job(ctx: RunContext, files_to_process) -> Optional[JobSpec]:
-    """Validate pending files still exist and, if any survive, write the
-    upload metadata JSON and the HARVESTING.sh cmsDriver script (cmsRun
-    ALCAHARVEST only -- the upload is a separate step, see upload_conditions).
-    Returns None if nothing to process."""
+def harvest_job_dir(ctx: RunContext, files_to_process):
+    """Where the harvest of these files goes, without writing anything: (job directory, the files that still exist,
+    their LS from lineage, or None if one has none), the directory named after those files. None if none exists."""
     input_files = {f for f in files_to_process if Path(f).exists()}
     if not input_files:
         return None
     lumisections = lineage.lumisections_of(input_files)
-
     job_dir = Path(ctx.working_dir) / lineage.job_dir_name("harvestJob", ctx.run_number, input_files, lumisections)
+    return job_dir, input_files, lumisections
+
+
+def prepare_harvesting_job(ctx: RunContext, files_to_process, since=_RUN_SINCE) -> Optional[JobSpec]:
+    """Validate pending files still exist and, if any survive, write the
+    upload metadata JSON and the HARVESTING.sh cmsDriver script (cmsRun
+    ALCAHARVEST only -- the upload is a separate step, see upload_conditions).
+    Returns None if nothing to process.
+
+    `since` is what the metadata says, None (no since) included. By default it's the run's, as the original loops
+    have it: harvest_plan.since_for under the default upload policy, the run number, or None for BeamSpot. A planned
+    batch's comes from its calibration's upload policy (run_step.harvest_batch)."""
+    found = harvest_job_dir(ctx, files_to_process)
+    if found is None:
+        return None
+    job_dir, input_files, lumisections = found
     job_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(job_dir, 0o777)
 
@@ -186,7 +193,8 @@ def prepare_harvesting_job(ctx: RunContext, files_to_process) -> Optional[JobSpe
     conf_driver = conf_step4["cms_driver"]
     conf_upload = conf_step4["upload_metadata"]
 
-    since = None if "BeamSpot" in ctx.calibration_name else ctx.run_number
+    if since is _RUN_SINCE:
+        since = harvest_plan.since_for(ctx.calibration_name, ctx.run_number, harvest_plan.UploadPolicy())
 
     metadata = {
         "destinationDatabase": conf_upload["destinationDatabase"],
@@ -286,6 +294,21 @@ def upload_conditions(job_spec: JobSpec):
     return shell.run_job_script(
         "UPLOAD.sh", job_spec.job_dir, stdout_log="upload_stdout.log", stderr_log="upload_stderr.log"
     )
+
+
+def upload_harvested(ctx: RunContext, job_dir):
+    """Upload the payload an earlier harvest left in job_dir, without preparing that harvest again: its HARVESTING.sh
+    and metadata stay as it wrote them. upload_conditions needs only the payload's name and the command."""
+    conf_step4 = ctx.calib_config["step_4_config"]
+    job_spec = JobSpec(
+        job_dir=Path(job_dir),
+        script_name="HARVESTING.sh",
+        final_db_name=conf_step4["final_db_name"],
+        metadata_filename=conf_step4["metadata_filename"],
+        input_files=set(),  # what the harvest's were doesn't matter to its upload
+        upload_command=ctx.ngt_params.get("UPLOAD_COMMAND", DEFAULT_UPLOAD_COMMAND),
+    )
+    return upload_conditions(job_spec)
 
 
 def finalize_cycle(ctx: RunContext, job_spec: Optional[JobSpec], decision: CycleDecision):

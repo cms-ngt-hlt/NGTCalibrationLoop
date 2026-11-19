@@ -20,7 +20,7 @@ import pytest
 import yaml
 from support.fake_subprocess import FakeEOS, make_fake_run
 
-from ngt_calibration_loop import config, oms, shell, step2
+from ngt_calibration_loop import config, harvest_plan, oms, shell, step2
 
 CALIBRATION = "EcalPedestals"  # minLsToProcess=50 per calibrationYAML/EcalPedestals.yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -310,7 +310,7 @@ def test_a_check_with_nothing_to_process_asks_oms_once_and_says_when_the_run_end
 
     decision = step2.check_ls_for_processing(ctx)  # no files yet, of OMS's 100 LS
 
-    assert (decision.action, decision.run_end_time, queries) == ("wait", now, ["runs"])
+    assert (decision.action, decision.run_end_time, decision.last_ls, queries) == ("wait", now, 100, ["runs"])
 
 
 def test_run_ended_and_files_caught_up_forces_final(isolated_env, fake_eos):
@@ -455,11 +455,35 @@ def test_finalize_writes_run_end_and_summary_logs_when_final(isolated_env, fake_
     assert is_final is True
 
     working_dir = Path(ctx.working_dir)
-    assert (working_dir / "runEnd.log").exists()
+    assert json.loads((working_dir / "runEnd.log").read_text(encoding="utf-8"))["reason"] == "final"
     all_processed = (working_dir / "allLSProcessed.log").read_text(encoding="utf-8")
     assert "run398600_ls0051.root" in all_processed
     expected_outputs = (working_dir / "expectedOutputs.log").read_text(encoding="utf-8")
     assert "run398600_LS0051To0051_ecalPedsStep2.root" in expected_outputs
+
+
+def test_the_run_end_says_why_and_when_with_the_facts_it_is_given(isolated_env):
+    ctx = _latch_live_run(398600)
+
+    written = step2.mark_run_ended(ctx, "end_grace_expired", last_ls_oms=120, files_handed_out=3)
+
+    run_end = json.loads((Path(ctx.working_dir) / "runEnd.log").read_text(encoding="utf-8"))
+    assert run_end == written
+    assert (run_end["reason"], run_end["last_ls_oms"], run_end["files_handed_out"]) == ("end_grace_expired", 120, 3)
+    assert datetime.fromisoformat(run_end["ended_at"]).utcoffset() == timedelta(0)
+    assert harvest_plan.read_run_end(ctx.working_dir) == run_end
+    assert not list(Path(ctx.working_dir).glob("*.partial"))
+
+
+def test_a_run_ends_once_but_an_empty_run_end_is_written_over(isolated_env):
+    """An empty runEnd.log is the original loops', or an older run's: it says only that the run ended."""
+    ctx = _latch_live_run(398600)
+    run_end_log = Path(ctx.working_dir) / "runEnd.log"
+    run_end_log.touch()
+
+    assert step2.mark_run_ended(ctx, "final")["reason"] == "final"
+    assert step2.mark_run_ended(ctx, "latch_time_expired") is None
+    assert json.loads(run_end_log.read_text(encoding="utf-8"))["reason"] == "final"
 
 
 def test_no_job_prepared_when_no_ls_to_process(isolated_env, fake_eos, job_runner):

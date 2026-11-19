@@ -15,6 +15,7 @@ logic to avoid gigantic cmsRun jobs").
 """
 
 import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -59,6 +60,7 @@ class CycleDecision:
     ls_to_process: set
     still_have_time: bool
     run_end_time: Optional[datetime] = None  # OMS's, if the decision asked it: every "wait" has
+    last_ls: Optional[int] = None  # OMS's last lumisection, the same way
 
 
 @dataclass
@@ -168,7 +170,8 @@ def check_ls_for_processing(ctx: RunContext):
     ContinueAfterCheckLS transition conditions (WeStillHaveTime,
     ThereAreLSWaiting/ThereAreEnoughLS, RunHasEndedAndFilesAreReady), in the
     same precedence order as the original transition list. Only the last asks
-    OMS about the run, once, and the decision says when OMS has it ending."""
+    OMS about the run, once, and the decision says when OMS has it ending, and
+    its last lumisection."""
     already_processed = load_already_processed(ctx.working_dir)
     available = eos.available_files(ctx.path_where_files_appear)
     ls_to_process = set(available) - already_processed
@@ -184,9 +187,8 @@ def check_ls_for_processing(ctx: RunContext):
 
     status = oms.run_status(ctx.run_number)
     action = "final" if _run_has_ended_and_files_are_ready(status, available) else "wait"
-    return CycleDecision(
-        action=action, ls_to_process=ls_to_process, still_have_time=True, run_end_time=status.end_time
-    )
+    return CycleDecision(action=action, ls_to_process=ls_to_process, still_have_time=True,
+                         run_end_time=status.end_time, last_ls=status.last_ls)
 
 
 def prepare_express_job(ctx: RunContext, ls_to_process) -> Optional[JobSpec]:
@@ -290,9 +292,10 @@ def run_express_job(job_spec: JobSpec):
 
 
 def finalize_cycle(ctx: RunContext, job_spec: Optional[JobSpec], decision: CycleDecision):
-    """Durably record a successfully-launched batch, and write runEnd.log if
-    this was the final cycle. Called only after run_express_job succeeds (or
-    was skipped because there was nothing to process)."""
+    """Durably record a successfully-launched batch, and mark the run ended
+    (mark_run_ended) if this was the final cycle. Called only after
+    run_express_job succeeds (or was skipped because there was nothing to
+    process)."""
     if job_spec is not None:
         log_path = Path(ctx.working_dir) / PROCESSED_LOG_NAME
         with open(log_path, "a", encoding="utf-8") as f:
@@ -303,7 +306,26 @@ def finalize_cycle(ctx: RunContext, job_spec: Optional[JobSpec], decision: Cycle
             f.write("file:" + str(Path(ctx.working_dir) / job_spec.output_file) + "\n")
 
     if decision.action == "final":
-        logging.info(f"Processing of run {ctx.run_number} has ended. Creating runEnd.log...")
-        (Path(ctx.working_dir) / RUN_END_LOG_NAME).touch()
+        mark_run_ended(ctx, "final")
 
     return decision.action == "final"
+
+
+def mark_run_ended(ctx: RunContext, reason, **facts):
+    """Record that the run is over for this calibration, and why: runEnd.log, written atomically as one JSON object,
+    {"reason", "ended_at", **facts}. The facts are JSON values; the harvest planner reads last_ls_oms
+    (harvest_plan.read_run_end). Everything else that reads runEnd.log only tests that it exists.
+
+    A run ends once: a runEnd.log already there is kept, unless it's empty, as the original loops' (and an older
+    run's) are. Returns what was written, or None if it was kept."""
+    path = Path(ctx.working_dir) / RUN_END_LOG_NAME
+    if path.exists() and path.stat().st_size > 0:
+        logging.info(f"Run {ctx.run_number} has ended already: {RUN_END_LOG_NAME} kept as it is")
+        return None
+
+    record = {"reason": reason, "ended_at": datetime.now(timezone.utc).isoformat(), **facts}
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    partial.replace(path)
+    logging.info(f"Processing of run {ctx.run_number} has ended ({reason}): wrote {RUN_END_LOG_NAME}")
+    return record

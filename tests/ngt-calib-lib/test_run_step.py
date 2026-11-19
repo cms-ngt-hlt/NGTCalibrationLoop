@@ -1,17 +1,20 @@
 """Tests for ngt_calibration_loop.run_step: one step of the per-file pipeline as one call (prepare, run the job
-script, finalize), the result each step leaves in the run's working directory for the next, "nothing to do", and the
-command line that runs a step outside Airflow. Job launches are recorded by the job_runner fixture and EOS is
-fake_eos (see conftest.py), so nothing runs cmsRun.
+script, finalize), the result each step leaves in the run's working directory for the next, "nothing to do", Step 4's
+planned batches (their harvest, their upload, and what each records in its job directory), and the command line that
+runs a step outside Airflow. Job launches are recorded by the job_runner fixture and EOS is fake_eos (see
+conftest.py), so nothing runs cmsRun.
 """
 
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import omsapi
 import pytest
+import yaml
 
-from ngt_calibration_loop import lineage, run_step, step2, step4
+from ngt_calibration_loop import harvest_plan, lineage, run_step, shell, step2, step4
 
 CALIBRATION = "EcalPedestals"
 RUN = 398601
@@ -152,3 +155,225 @@ def test_the_command_line_prints_the_result_or_exits_99_with_nothing_to_do(isola
 
     assert run_step.main(argv) == run_step.EXIT_NOTHING_TO_DO  # it's processed now
     assert "already processed" in capsys.readouterr().err
+
+
+# --- Step 4's planned batches -----------------------------------------------------------------------------------------
+
+
+def _plan(ctx, *lumisections):
+    """Step 3 outputs for these LS, one each, with their lineage, and then a planning pass: the job directory of the
+    one batch it plans."""
+    for ls in lumisections:
+        output = _alca_output(ctx.working_dir / f"alcaPromptJob_run{RUN}_LS{ls:04d}To{ls:04d}")
+        lineage.write(output, [ls], [f"/eos/raw/run{RUN}_ls{ls:04d}.root"])
+    ((_, job_dir),) = harvest_plan.plan_calibration(CALIBRATION)
+    return Path(job_dir)
+
+
+def _harvester_writes(job_dir, payload=b"(FAKE) payload\n"):
+    """The payload HARVESTING.sh would leave in its job directory: the job runner runs no script."""
+    (job_dir / "NGTCalibEcalPedestals.db").write_bytes(payload)
+
+
+def _patch_step_4_config(isolated_env, **blocks):
+    path = isolated_env.calib_yaml_dir / f"{CALIBRATION}.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["step_4_config"].update(blocks)
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+
+def test_a_planned_batch_is_harvested_in_its_job_directory_once(isolated_env, job_runner):
+    ctx = _seed_run()
+    job_dir = _plan(ctx, 51, 52)
+    _harvester_writes(job_dir, b"payload")
+
+    result = run_step.harvest_batch(CALIBRATION, RUN, job_dir)
+
+    assert [(call["script_name"], call["cwd"]) for call in job_runner] == [("HARVESTING.sh", str(job_dir))]
+    assert result["payload"] == str(job_dir / "NGTCalibEcalPedestals.db")
+    assert (result["sha256"], result["lumisections"]) == (hashlib.sha256(b"payload").hexdigest(), [51, 52])
+    assert harvest_plan.read_record(job_dir).result == result
+    # Run again, as a retry after its pod finished: the same result, and no second harvest.
+    assert run_step.harvest_batch(CALIBRATION, RUN, job_dir) == result
+    assert len(job_runner) == 1
+
+
+@pytest.mark.parametrize("iov, since", [("run", RUN), ("lumi", RUN << 32 | 51)])
+def test_a_batchs_metadata_has_the_since_of_its_calibrations_upload_policy(isolated_env, job_runner, iov, since):
+    _patch_step_4_config(isolated_env, upload={"iov": iov})
+    ctx = _seed_run()
+    job_dir = _plan(ctx, 51, 52)
+    _harvester_writes(job_dir)
+
+    run_step.harvest_batch(CALIBRATION, RUN, job_dir)
+
+    assert json.loads((job_dir / "NGTCalibEcalPedestals.txt").read_text(encoding="utf-8"))["since"] == since
+
+
+def test_a_batch_whose_harvester_wrote_no_payload_has_a_result_without_one(isolated_env, job_runner):
+    ctx = _seed_run()
+    job_dir = _plan(ctx, 51)
+    job_runner.queue_failure(returncode=step4.NO_PAYLOAD_EXIT_CODE, match="HARVESTING")
+
+    result = run_step.harvest_batch(CALIBRATION, RUN, job_dir)
+
+    assert (result["payload"], result["sha256"], result["lumisections"]) == (None, None, [51])
+    assert harvest_plan.pending_uploads(CALIBRATION) == []
+
+
+def test_a_failed_harvest_is_planned_again_until_it_is_given_up_and_then_never_run(isolated_env, job_runner):
+    """Each harvest that starts counts: after MAX_ATTEMPTS of them the batch is given up."""
+    ctx = _seed_run()
+    job_dir = _plan(ctx, 51)
+    job_runner.queue_failure(match="HARVESTING", times=None)
+    for attempt in range(1, harvest_plan.MAX_ATTEMPTS + 1):
+        with pytest.raises(shell.JobScriptFailedError):
+            run_step.harvest_batch(CALIBRATION, RUN, job_dir)
+        planned_next = [(RUN, str(job_dir))] if attempt < harvest_plan.MAX_ATTEMPTS else []
+        assert harvest_plan.plan_calibration(CALIBRATION) == planned_next, f"after attempt {attempt}"
+
+    # A task of an earlier attempt, cleared by hand.
+    with pytest.raises(run_step.NothingToDo, match=f"given up after {harvest_plan.MAX_ATTEMPTS} attempts"):
+        run_step.harvest_batch(CALIBRATION, RUN, job_dir)
+    assert len(job_runner) == harvest_plan.MAX_ATTEMPTS
+
+
+@pytest.mark.parametrize(
+    "lumisections, gone, error",
+    [((51, 52), 52, run_step.BatchMismatchError), ((51,), 51, run_step.NothingToDo)],
+    ids=["one-of-its-files", "all-of-them"],
+)
+def test_a_batch_whose_files_are_gone_is_not_harvested(isolated_env, job_runner, lumisections, gone, error):
+    ctx = _seed_run()
+    job_dir = _plan(ctx, *lumisections)
+    (ctx.working_dir / f"alcaPromptJob_run{RUN}_LS{gone:04d}To{gone:04d}" / "PromptCalibProdEcalPedestals.root").unlink()
+
+    with pytest.raises(error, match="gone"):
+        run_step.harvest_batch(CALIBRATION, RUN, job_dir)
+    assert job_runner == []
+    # Refused before anything was written: no harvest of the remaining file was prepared, here or in its own directory.
+    assert [path.name for path in ctx.working_dir.glob("harvestJob_*")] == [job_dir.name]
+    assert sorted(path.name for path in job_dir.iterdir()) == ["batch.json"]
+
+
+def test_a_directory_the_planner_planned_nothing_in_is_no_batch(isolated_env, job_runner):
+    ctx = _seed_run()
+    with pytest.raises(FileNotFoundError, match="no batch was planned there"):
+        run_step.harvest_batch(CALIBRATION, RUN, ctx.working_dir / "harvestJob_run398601_0123456789")
+    assert job_runner == []
+
+
+def test_a_harvested_batch_is_uploaded_once_as_its_harvest_left_it(isolated_env, job_runner, monkeypatch):
+    ctx = _seed_run()
+    job_dir = _plan(ctx, 51)
+    _harvester_writes(job_dir)
+    harvested = run_step.harvest_batch(CALIBRATION, RUN, job_dir)
+    monkeypatch.setattr(step4, "prepare_harvesting_job", lambda *args, **kwargs: pytest.fail("prepared again"))
+
+    uploaded = run_step.upload_batch(CALIBRATION, RUN, job_dir)
+
+    assert [(call["script_name"], call["cwd"]) for call in job_runner[1:]] == [("UPLOAD.sh", str(job_dir))]
+    assert (uploaded["since"], uploaded["sha256"]) == (RUN, harvested["sha256"])
+    assert harvest_plan.read_record(job_dir).uploaded == uploaded
+    # Run again: the same record, and no second upload.
+    assert run_step.upload_batch(CALIBRATION, RUN, job_dir) == uploaded
+    assert len(job_runner) == 2
+
+
+def test_an_upload_that_a_newer_payload_overtook_uploads_nothing(isolated_env, job_runner):
+    """2026-11-04: a retried upload put an older payload over the newer one uploaded in the meantime."""
+    ctx = _seed_run()
+    older = _plan(ctx, 51)
+    _harvester_writes(older, b"older")
+    run_step.harvest_batch(CALIBRATION, RUN, older)
+    newer = _plan(ctx, 52)
+    _harvester_writes(newer, b"newer")
+    run_step.harvest_batch(CALIBRATION, RUN, newer)
+    run_step.upload_batch(CALIBRATION, RUN, newer)
+
+    with pytest.raises(run_step.NothingToDo, match="a newer one supersedes it"):
+        run_step.upload_batch(CALIBRATION, RUN, older)
+    assert [call["cwd"] for call in job_runner if call["script_name"] == "UPLOAD.sh"] == [str(newer)]
+
+
+def test_an_upload_that_keeps_failing_is_given_up_and_lets_the_run_close(isolated_env, job_runner):
+    """One the conditions DB keeps refusing mustn't hold every later harvest DAG run up, nor the run open."""
+    ctx = _seed_run()
+    job_dir = _plan(ctx, 51)
+    _harvester_writes(job_dir)
+    run_step.harvest_batch(CALIBRATION, RUN, job_dir)
+    job_runner.queue_failure(match="UPLOAD", times=None)
+    for _ in range(harvest_plan.MAX_UPLOAD_FAILURES):
+        assert harvest_plan.pending_uploads(CALIBRATION) == [(RUN, str(job_dir))]
+        with pytest.raises(shell.JobScriptFailedError):
+            run_step.upload_batch(CALIBRATION, RUN, job_dir)
+
+    assert harvest_plan.pending_uploads(CALIBRATION) == []
+    with pytest.raises(run_step.NothingToDo):
+        run_step.upload_batch(CALIBRATION, RUN, job_dir)
+
+    (ctx.working_dir / "runEnd.log").touch()
+    assert harvest_plan.plan_calibration(CALIBRATION) == []  # the run-end window holds what's harvested already
+    assert harvest_plan.close_finished_runs(CALIBRATION) == [RUN]
+
+
+def test_an_upload_that_hangs_until_the_task_times_out_counts_as_failed(isolated_env, job_runner, monkeypatch):
+    class TaskTimeout(BaseException):  # as Airflow's AirflowTaskTimeout
+        pass
+
+    def _hang(*args):
+        raise TaskTimeout("Timeout, PID: 1234")
+
+    ctx = _seed_run()
+    job_dir = _plan(ctx, 51)
+    _harvester_writes(job_dir)
+    run_step.harvest_batch(CALIBRATION, RUN, job_dir)
+    monkeypatch.setattr(step4, "upload_harvested", _hang)
+
+    with pytest.raises(TaskTimeout):
+        run_step.upload_batch(CALIBRATION, RUN, job_dir)
+    assert harvest_plan.read_record(job_dir).upload_failures["failures"] == 1
+
+
+def test_a_file_handed_out_is_in_flight_until_it_is_marked_done(isolated_env):
+    ctx = _seed_run()
+    harvest_plan.record_handed_out(ctx.working_dir, "/eos/raw/ls51.root", [51])
+    assert harvest_plan.gather_run_state(CALIBRATION, RUN).in_flight == {"/eos/raw/ls51.root"}
+
+    marker = run_step.mark_file_done(CALIBRATION, RUN, "/eos/raw/ls51.root", "failed")
+
+    assert (marker["file"], marker["status"]) == ("/eos/raw/ls51.root", "failed")
+    assert harvest_plan.gather_run_state(CALIBRATION, RUN).in_flight == set()
+    with pytest.raises(ValueError, match="status"):
+        run_step.mark_file_done(CALIBRATION, RUN, "/eos/raw/ls52.root", "maybe")
+
+
+def test_the_command_line_runs_a_batch_or_exits_99_with_nothing_to_do(isolated_env, job_runner, capsys, monkeypatch):
+    ctx = _seed_run()
+    job_dir = _plan(ctx, 51)
+    job_runner.queue_failure(returncode=step4.NO_PAYLOAD_EXIT_CODE, match="HARVESTING")
+    monkeypatch.chdir(ctx.working_dir)  # by hand, in the run's directory
+    argv = ["--calibration", CALIBRATION, "--run", str(RUN), "--batch", job_dir.name]
+
+    assert run_step.main(["harvest_batch", *argv]) == 0  # no payload is an outcome, not nothing to do
+    printed = capsys.readouterr().out.strip().splitlines()[-1]
+    assert json.loads(printed) == harvest_plan.read_record(job_dir).result
+
+    assert run_step.main(["upload_batch", *argv]) == run_step.EXIT_NOTHING_TO_DO
+    assert "has no payload to upload" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv, missing",
+    [
+        (["harvest_batch", "--calibration", CALIBRATION, "--run", "1", "--file", "/eos/raw/ls51.root"], "--batch"),
+        (["step2_express", "--calibration", CALIBRATION, "--run", "1", "--batch", "harvestJob_x"], "--file"),
+        (["upload_batch", "--calibration", CALIBRATION, "--batch", "harvestJob_x"], "--run"),
+    ],
+    ids=["a-batch-step-given-a-file", "a-file-step-given-a-batch", "no-run"],
+)
+def test_the_command_line_wants_a_file_for_a_files_step_and_a_batch_for_a_batchs(argv, missing, capsys):
+    with pytest.raises(SystemExit) as exited:
+        run_step.main(argv)
+    assert exited.value.code == 2
+    assert f"the following arguments are required: {missing}" in capsys.readouterr().err

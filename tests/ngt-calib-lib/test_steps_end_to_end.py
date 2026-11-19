@@ -1,7 +1,8 @@
 """One file through steps 2, 3 and 4 as the DAGs run them (ngt_calibration_loop.run_step), with every job script run for
 real, in the scenario player's scratch environment (sim_env.sh's sim_setup) and against its dummy conditions DB.
 
-- By default, on its fake toolchain: a placeholder for LS 51-54, in seconds.
+- By default, on its fake toolchain: a placeholder for LS 51-54, in seconds, through the per-file Step 4, and through
+  the batch the harvest planner plans for it (harvest_plan.plan_calibration, run_step.harvest_batch and upload_batch).
 - With `pytest -m cmssw`, on a real file with real CMSSW: the real-cmssw scenario's run, lumisections and
   calibration_config, on the file NGT_TEST_INPUT names. Run it in a shell where cmsset_default.sh was sourced and a
   release cmsenv'd, whose Python has pytest and PyYAML, and which reaches Frontier: lxplus, a GitLab runner with CVMFS,
@@ -26,7 +27,7 @@ import yaml
 
 import fake_conddb  # scenario-player/fake_conddb.py
 import seed  # scenario-player/seed.py
-from ngt_calibration_loop import lineage, run_step, step2
+from ngt_calibration_loop import harvest_plan, lineage, run_step, step2
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLAYER = REPO_ROOT / "scenario-player"
@@ -73,18 +74,40 @@ def _through_every_step(run, file_path):
     return result["payload"]
 
 
-def test_one_file_through_every_step_on_the_fake_toolchain(tmp_path, monkeypatch):
+@pytest.fixture
+def fake_toolchain(tmp_path, monkeypatch):
+    """The scratch environment, with the fake toolchain first on PATH: its home."""
     home = _scratch_environment(tmp_path, monkeypatch)
     monkeypatch.setenv("PATH", f"{PLAYER / 'bin'}{os.pathsep}{os.environ['PATH']}")
     for name in [n for n in os.environ if n.startswith("BASH_FUNC_")]:  # a real cmsenv's, which bash would prefer
         monkeypatch.delenv(name)
-    file_path = _seed(home, 398601, "51-54")
+    return home
+
+
+def test_one_file_through_every_step_on_the_fake_toolchain(fake_toolchain):
+    file_path = _seed(fake_toolchain, 398601, "51-54")
 
     payload = _through_every_step(398601, file_path)
 
     (row,) = fake_conddb.read_ledger()
     assert (row["calibration"], row["run"], row["lumisections"]) == (CALIBRATION, 398601, [51, 52, 53, 54])
     assert lineage.read(payload)["lumisections"] == row["lumisections"], "the library's lineage agrees with the fakes"
+
+
+def test_one_file_through_a_planned_harvest_and_its_upload_on_the_fake_toolchain(fake_toolchain):
+    file_path = _seed(fake_toolchain, 398601, "51-54")
+    for step in ("step2_express", "step3_alca"):
+        run_step.STEPS[step](CALIBRATION, 398601, file_path)
+
+    ((run, job_dir),) = harvest_plan.plan_calibration(CALIBRATION)
+    harvested = run_step.harvest_batch(CALIBRATION, run, job_dir)
+    uploaded = run_step.upload_batch(CALIBRATION, run, job_dir)
+
+    (row,) = fake_conddb.read_ledger()
+    assert (row["calibration"], row["run"], row["lumisections"]) == (CALIBRATION, 398601, [51, 52, 53, 54])
+    assert Path(row["job_dir"]).resolve() == Path(job_dir).resolve(), "uploaded from the batch's job directory"
+    assert harvested["lumisections"] == row["lumisections"]
+    assert (uploaded["since"], uploaded["sha256"]) == (398601, harvested["sha256"])
 
 
 @pytest.mark.cmssw

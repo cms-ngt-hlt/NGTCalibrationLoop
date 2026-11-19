@@ -337,6 +337,45 @@ def test_beamspot_metadata_has_no_since(isolated_env, job_runner):
     assert metadata["since"] is None
 
 
+def _one_step3_output(isolated_env, calibration):
+    """A run of the calibration with one Step 3 output, as Step 4 finds it: the run's context, and the output."""
+    run_dir = isolated_env.data_dir / calibration / "run398600"
+    run_dir.mkdir(parents=True)
+    ctx = step4.build_run_context(calibration, "398600")
+    conf = ctx.calib_config["step_4_config"]
+    job_dir = run_dir / "alcaPromptJob000"
+    job_dir.mkdir()
+    (job_dir / conf["step_3_witness_suffix"]).touch()
+    (job_dir / conf["step_3_root_filename"]).write_bytes(b"fake alcareco root file")
+    return ctx, {job_dir / conf["step_3_root_filename"]}
+
+
+@pytest.mark.parametrize(
+    "calibration, since",
+    [(CALIBRATION, 398600 << 32 | 51), (CALIBRATION, None), ("BeamSpot", 398600 << 32 | 51)],
+)
+def test_the_metadata_has_the_since_it_is_given(isolated_env, calibration, since):
+    """As a planned batch's is, from its calibration's upload policy (run_step.harvest_batch): None too, and one for
+    BeamSpot, which has none only by default."""
+    ctx, files = _one_step3_output(isolated_env, calibration)
+    job_spec = step4.prepare_harvesting_job(ctx, files, since=since)
+    metadata = json.loads((job_spec.job_dir / job_spec.metadata_filename).read_text(encoding="utf-8"))
+    assert metadata["since"] == since
+
+
+def test_a_harvested_payload_is_uploaded_with_the_metadata_its_harvest_wrote(isolated_env, job_runner):
+    ctx, files = _one_step3_output(isolated_env, CALIBRATION)
+    job_spec = step4.prepare_harvesting_job(ctx, files, since=398600 << 32 | 51)
+
+    step4.upload_harvested(ctx, job_spec.job_dir)
+
+    assert [(call["script_name"], call["cwd"]) for call in job_runner] == [("UPLOAD.sh", str(job_spec.job_dir))]
+    upload_script = (job_spec.job_dir / "UPLOAD.sh").read_text(encoding="utf-8")
+    assert "\nuploadConditions.py NGTCalibEcalPedestals.db\n" in upload_script
+    metadata = json.loads((job_spec.job_dir / job_spec.metadata_filename).read_text(encoding="utf-8"))
+    assert metadata["since"] == 398600 << 32 | 51  # not the run's: the harvest wasn't prepared again
+
+
 def test_no_job_prepared_when_nothing_to_process(isolated_env, job_runner):
     run_dir = _run_dir(isolated_env, 398600)
     run_dir.mkdir(parents=True)
