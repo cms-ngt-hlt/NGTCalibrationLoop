@@ -26,7 +26,7 @@ from sqlalchemy import or_
 
 POLL_SECONDS = 2
 DAGS_LIKE = "ngt_watch_%"
-ASSETS_LIKE = ("ngt://runs%", "ngt://files/%")
+ASSETS_LIKE = ("ngt://runs%", "ngt://files/%", "ngt://alcaprompt/%", "ngt://run-ends/%", "ngt://payloads/%")
 RETRY_STATES = ("up_for_retry", "failed")
 
 
@@ -46,12 +46,33 @@ def _payload(extra):
 
 
 def _describe(payload):
+    """An event's payload in a few words: a new run or file, a file's Step 3 over (`announce`), a run's end, or what a
+    harvest made (one in a step pod says nothing)."""
+    if "window" in payload:
+        made = f"payload LS {_ls_range(payload.get('lumisections'))}" if payload.get("payload") else "no payload"
+        start, end = payload["window"]
+        return f"run {payload.get('run')} LS {start}-{end} harvested: {made}"
+
     bits = []
-    if "run_number" in payload:
-        bits.append(f"run {payload['run_number']}")
+    run = payload.get("run_number", payload.get("run"))
+    if run is not None:
+        bits.append(f"run {run}")
     if payload.get("file"):
         bits.append(str(payload["file"]).rsplit("/", 1)[-1])
+    if payload.get("lumisections"):
+        bits.append(f"LS {_ls_range(payload['lumisections'])}")
+    if payload.get("status"):
+        bits.append(str(payload["status"]))
+    if payload.get("reason"):
+        bits.append(f"ended: {payload['reason']}")
     return ", ".join(bits) or "no payload"
+
+
+def _ls_range(lumisections):
+    lumisections = sorted(lumisections or [])
+    if not lumisections:
+        return "?"
+    return str(lumisections[0]) if len(lumisections) == 1 else f"{lumisections[0]}-{lumisections[-1]}"
 
 
 def _trigger_of(dag_run):
@@ -94,6 +115,12 @@ def _tries(ti):
     return f"try {ti.try_number} of {ti.max_tries + 1}"
 
 
+def _task(ti):
+    """A task's id, with its map index if it's one of a mapped task's (the harvest DAG's harvests, the upload DAG's
+    uploads)."""
+    return ti.task_id if ti.map_index < 0 else f"{ti.task_id}[{ti.map_index}]"
+
+
 def follow(since):
     """Poll until stopped, reporting changes only. A database that isn't there yet (`play` from a
     cold start creates it) is waited for, not reported."""
@@ -115,10 +142,10 @@ def follow(since):
                     key, state = (ti.dag_id, ti.run_id, ti.task_id, ti.map_index), str(ti.state)
                     if state in RETRY_STATES and retried.get(key) != (state, ti.try_number):
                         retried[key] = (state, ti.try_number)
-                        lines.append(f"task {ti.task_id} of {ti.dag_id} ({_trigger_of(dag_run)}): {state}, {_tries(ti)}")
+                        lines.append(f"task {_task(ti)} of {ti.dag_id} ({_trigger_of(dag_run)}): {state}, {_tries(ti)}")
                     elif state == "success" and key in retried and retried[key][0] != "success":
                         retried[key] = (state, ti.try_number)
-                        lines.append(f"task {ti.task_id} of {ti.dag_id} ({_trigger_of(dag_run)}): success on {_tries(ti)}")
+                        lines.append(f"task {_task(ti)} of {ti.dag_id} ({_trigger_of(dag_run)}): success on {_tries(ti)}")
             _emit(lines)
         except Exception:  # not migrated / not reachable yet, or a transient error: try again
             pass
@@ -156,14 +183,14 @@ def summary(since):
         ]
         print("    Tasks that needed more than one try:" + ("" if retried else " none"))
         for ti, dag_run in retried:
-            print(f"      {ti.dag_id}.{ti.task_id} ({_trigger_of(dag_run)}): {ti.state} on {_tries(ti)}")
+            print(f"      {ti.dag_id}.{_task(ti)} ({_trigger_of(dag_run)}): {ti.state} on {_tries(ti)}")
 
         print("    Asset events:")
         events = {}
         for event, uri in _events(session, since):
             events.setdefault(uri, []).append(event)
         for uri, uri_events in sorted(events.items()):
-            print(f"      {uri.rstrip('/'):28s} {len(uri_events):3d}  last: {_describe(_payload(uri_events[-1].extra))}")
+            print(f"      {uri.rstrip('/'):32s} {len(uri_events):3d}  last: {_describe(_payload(uri_events[-1].extra))}")
         if not events:
             print("      (none)")
 
@@ -172,7 +199,7 @@ def summary(since):
         for asset in _ngt_assets(session).order_by(AssetModel.uri):
             for row in session.query(AssetStateStoreModel).filter(AssetStateStoreModel.asset_id == asset.id):
                 found = True
-                print(f"      {asset.uri.rstrip('/'):28s} {row.key} = {_watermark(row.value)}")
+                print(f"      {asset.uri.rstrip('/'):32s} {row.key} = {_watermark(row.value)}")
         if not found:
             print("      (none -- a file watcher drops its emitted_run<N> once that run is finalized)")
 
