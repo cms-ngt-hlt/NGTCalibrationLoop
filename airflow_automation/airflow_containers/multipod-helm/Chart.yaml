@@ -5,7 +5,7 @@ description: >-
   the fake data and the logs on persistent volumes, and a pod to drive the demo from. See ../README.md.
 type: application
 version: 1.0.0
-appVersion: "3.3.1"
+appVersion: "3.4.0"
 dependencies:
   # Its values are this chart's under `airflow:`.
   - name: airflow

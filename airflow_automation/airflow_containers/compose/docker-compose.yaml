@@ -64,7 +64,7 @@ services:
       context: ../../..
       dockerfile: airflow_automation/airflow_containers/Dockerfile
       args:
-        AIRFLOW_BASE_IMAGE: ${NGT_AIRFLOW_BASE_IMAGE:-apache/airflow:slim-3.3.1-python3.12}
+        AIRFLOW_BASE_IMAGE: ${NGT_AIRFLOW_BASE_IMAGE:-apache/airflow:slim-3.4.0-python3.12}
     command: ["bash", "-c", 'if [ -f "$$NGT_DEV_HOME/env.sh" ]; then airflow db migrate; else airflow_demo.sh setup; fi']
     restart: "no"
     volumes:

@@ -17,7 +17,7 @@ Airflow DAGs against the fake OMS/EOS/CMSSW toolchain. No real data, no real upl
 | Keep its history, with one pod per Airflow component | [Several pods on Kubernetes](#several-pods-on-kubernetes-with-persistent-storage) (`multipod-helm/`) | a cluster with shareable volumes, `kubectl`, Helm 4, Docker |
 | The same on `daq-dev` | [`daq-dev-multipod/`](daq-dev-multipod/README.md) | a CMS account, a tenant there |
 
-All of them come from one image, [`Dockerfile`](Dockerfile): Airflow 3.3.1 plus this repo at `/opt/ngt`.
+All of them come from one image, [`Dockerfile`](Dockerfile): Airflow 3.4.0 plus this repo at `/opt/ngt`.
 
 ## Separate containers, on one machine
 

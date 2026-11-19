@@ -64,8 +64,10 @@ BATCH_ASSET_EVENTS = "batch_asset_events" in inspect.signature(AssetTriggeredTim
 CALIBRATIONS = triggers.CALIBRATIONS
 
 RUN_PRIMER_DAG_ID = "ngt_watch_run_primer"
-# More than a run's files ever in flight at once (see _build_process_dag).
-PROCESS_MAX_ACTIVE_RUNS = 1000
+# How many files a process DAG has in flight at once. On 3.4, a bound: the events past it wait in Airflow's queue, a
+# run each. On 3.3, more than a run's files ever in flight at once: there a DAG at its limit makes one run of the events
+# queued up to its turn, and those that came meanwhile wake nothing (daq-dev, 2026-11-15: the last 3 of 14 files).
+PROCESS_MAX_ACTIVE_RUNS = 32 if BATCH_ASSET_EVENTS else 1000
 
 # Steps 2, 3 and 4's harvests run in the worker, as the library's step runner, unless the deployment gives a pod
 # template: the YAML of a Pod, in NGT_STEP_POD_TEMPLATE (multipod-helm's values-step-pods.yaml). Then each runs in a
@@ -317,8 +319,7 @@ def _build_process_dag(calibration):
         schedule=_asset_schedule([FILE_ASSETS[calibration]], batch=False, min_period=0),
         start_date=pp.DAG_START_DATE,
         catchup=False,
-        # Never at its limit: there, a DAG woken by an Asset waits, and Airflow then makes one run for the events up to
-        # its queue entry and drops those that came meanwhile (3.3.1; daq-dev, 2026-11-15: the last 3 of 14 files).
+        # A run per file, which on 3.3 only holds while the DAG is never at its limit: see PROCESS_MAX_ACTIVE_RUNS.
         # The scheduler's parallelism and max_active_tasks bound what runs at once.
         max_active_runs=PROCESS_MAX_ACTIVE_RUNS,
         default_args=pp.DEFAULT_ARGS,

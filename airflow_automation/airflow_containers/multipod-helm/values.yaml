@@ -65,7 +65,7 @@ stepPods:
 
 # Airflow's chart.
 airflow:
-  airflowVersion: "3.3.1"
+  airflowVersion: "3.4.0"
   images:
     airflow:
       repository: ngt-airflow  # a placeholder for your own build, as in ../onepod

@@ -43,9 +43,9 @@
 #NGT_COMPOSE_PORT=11100
 #COMPOSE_PROJECT_NAME="ngt_airflow_$NGT_INSTANCE"
 # The image built and run, and what it builds on. Set them to go through a mirror of Docker Hub, e.g.
-# registry.cern.ch/docker.io/apache/airflow:slim-3.3.1-python3.12 and .../library/postgres:16.
+# registry.cern.ch/docker.io/apache/airflow:slim-3.4.0-python3.12 and .../library/postgres:16.
 #NGT_AIRFLOW_IMAGE="ngt-airflow:$NGT_INSTANCE"
-#NGT_AIRFLOW_BASE_IMAGE="apache/airflow:slim-3.3.1-python3.12"
+#NGT_AIRFLOW_BASE_IMAGE="apache/airflow:slim-3.4.0-python3.12"
 #NGT_POSTGRES_IMAGE="postgres:16"
 # False for real logins instead of no-login admin (airflow_compose.sh logins prints them), and who those are.
 #NGT_AIRFLOW_ALL_ADMINS="True"

@@ -30,6 +30,7 @@ from airflow.models import DagBag  # noqa: E402
 from airflow.sdk import AssetAll, AssetAny, DeltaTriggerTimetable  # noqa: E402
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException  # noqa: E402
 from airflow.sdk.execution_time.context import OutletEventAccessors  # noqa: E402
+from airflow.serialization.serialized_objects import DagSerialization  # noqa: E402
 
 AIRFLOW_DAGS_DIR = Path(__file__).resolve().parents[2] / "airflow_automation" / "airflow_dags"
 if str(AIRFLOW_DAGS_DIR.parent) not in sys.path:  # so `import airflow_dags` resolves
@@ -224,8 +225,8 @@ def test_process_dags_watch_their_per_calibration_file_asset(dagbag):
         assert announce.trigger_rule == "all_done"
         assert [outlet.uri for outlet in announce.outlets] == [f"ngt://alcaprompt/{calibration.lower()}"]
         assert announce.retries == pp.BOOKKEEPING_RETRY_KWARGS["retries"] > 0
-        # At max_active_runs, Airflow drops the asset events that arrive while it waits.
-        assert dag.max_active_runs == watch.PROCESS_MAX_ACTIVE_RUNS >= 1000
+        # On 3.3, a DAG at max_active_runs drops the asset events that arrive while it waits; on 3.4 they queue.
+        assert dag.max_active_runs == watch.PROCESS_MAX_ACTIVE_RUNS == (32 if watch.BATCH_ASSET_EVENTS else 1000)
 
 
 def test_harvest_dags_are_woken_by_a_file_done_or_a_run_ended_and_plan_one_at_a_time(dagbag):
@@ -330,6 +331,53 @@ def test_each_dag_says_how_its_runs_take_their_events_the_harvest_dags_as_their_
 
     assert stated == [{"batch": False, "min_period": 0}, {"batch": False, "min_period": 0}, {"batch": True, "min_period": 120}]
     assert (harvest_dag.get_task("harvest").max_active_tis_per_dag, harvest_dag.max_active_runs) == (2, 3)
+
+
+@pytest.mark.skipif(not watch.BATCH_ASSET_EVENTS, reason="needs Airflow 3.4's batch_asset_events")
+def test_on_airflow_3_4_each_dags_runs_take_their_events_as_it_says_serialized_too(dagbag):
+    """A run per event for the primer and the process DAGs, one for every event queued for a harvest DAG: read back
+    from the DAGs' serialized form too, as the scheduler reads them (3.4.0b1 read a missing setting as batching)."""
+    expected = {watch.RUN_PRIMER_DAG_ID: False}
+    for calibration in CALIBRATIONS:
+        expected.update({watch._process_dag_id(calibration): False, watch._harvest_dag_id(calibration): True,
+                         watch._upload_dag_id(calibration): True})
+
+    for dag_id, batch in expected.items():
+        dag = dagbag.dags[dag_id]
+        assert dag.timetable.batch_asset_events is batch, dag_id
+        serialized = DagSerialization.from_dict(DagSerialization.to_dict(dag))
+        assert serialized.timetable.batch_asset_events is batch, dag_id
+
+
+@pytest.mark.skipif(watch.AssetAndTimeSchedule is None, reason="needs Airflow 3.4's AssetAndTimeSchedule")
+def test_on_airflow_3_4_min_period_seconds_rate_limits_the_harvest_dag(isolated_env):
+    """At most one harvest DAG run per period, and only once an event came: an AssetAndTimeSchedule, without catchup,
+    which would run the periods a quiet spell missed back to back."""
+    _patch_harvest_policy(isolated_env, min_period_seconds=120)
+    dag = watch._build_harvest_dag("EcalPedestals")
+
+    assert (type(dag.timetable).__name__, dag.catchup) == ("AssetAndTimeSchedule", False)
+    serialized = DagSerialization.from_dict(DagSerialization.to_dict(dag))
+    assert type(serialized.timetable).__name__ == "AssetAndTimeSchedule"
+    assert [asset.uri for asset in serialized.timetable.asset_condition.objects] == [
+        "ngt://alcaprompt/ecalpedestals", "ngt://run-ends/ecalpedestals"]
+
+
+def _patch_upload_policy(isolated_env, **upload):
+    """EcalPedestals' step_4_config.upload, with these keys changed."""
+    path = isolated_env.calib_yaml_dir / "EcalPedestals.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["step_4_config"]["upload"].update(upload)
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+
+@pytest.mark.skipif(watch.AssetAndTimeSchedule is None, reason="needs Airflow 3.4's AssetAndTimeSchedule")
+def test_on_airflow_3_4_upload_min_period_seconds_rate_limits_the_upload_dag_instead_of_its_timer(isolated_env):
+    _patch_upload_policy(isolated_env, min_period_seconds=300)
+    dag = watch._build_upload_dag("EcalPedestals")
+
+    assert (type(dag.timetable).__name__, dag.catchup) == ("AssetAndTimeSchedule", False)
+    assert [asset.uri for asset in dag.timetable.asset_condition.objects] == ["ngt://payloads/ecalpedestals"]
 
 
 def test_the_dags_parse_with_the_default_policy_where_no_calibration_yaml_can_be_read(tmp_path, monkeypatch, caplog):

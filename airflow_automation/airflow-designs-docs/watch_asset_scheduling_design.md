@@ -34,7 +34,8 @@ DagRun are involved in the watching itself. This design is built entirely out of
 static Assets, 7 of them with watchers, and DAGs that exist only to do work once a watcher, or
 another DAG's task, says there is work.
 
-The pieces it uses, verified against the installed Airflow 3.3.1:
+The pieces it uses, verified against Airflow 3.4.0, which this repo targets, and 3.3.1, which the DAGs
+also run on, without 3.4's batching and rate limit (§4):
 
 | Piece | Import | What it is |
 |---|---|---|
@@ -348,9 +349,9 @@ alone, and a calibration with `min_period_seconds` has none (below).
 
 **Why the disk, not the events.** A file's Step 3 output and its done marker are on disk before its
 `announce` event, a run's `runEnd.log` before its run-end event, and a harvest's `result.json` before
-its payload event, so a planner that starts after an event sees what it announced, and more. On
-3.3.1 an event that comes during a run wakes at most one more run, and some wake none (§6), which
-loses nothing here. A harvest is also cumulative, needing every
+its payload event, so a planner that starts after an event sees what it announced, and more. On 3.4
+the events that come during a run all go to the next one; on 3.3.1 they wake at most one more run,
+and some wake none (§6), which loses nothing here either. A harvest is also cumulative, needing every
 output of the window, which the events since the last harvest aren't.
 
 **An outage of the conditions DB** holds only the upload DAG, in its upload's retries (5, from a
@@ -363,7 +364,7 @@ DB keeps refusing holds neither every later upload DAG run up nor its run open. 
 neither uploaded nor anyone's reference: the best of the others goes instead.
 
 **With Airflow 3.4** (`_asset_schedule` and `_retrying_schedule`, which turn on by what the SDK has, not
-by version):
+by version; the tests read it back from the DAGs' serialized form, as the scheduler does):
 - `batch_asset_events=True` on the harvest and upload DAGs: a run takes every event queued while the
   last one was going, and its consumed events in the UI are exactly what woke it. The primer and the
   process DAGs get a run per event (`False`).
@@ -415,16 +416,19 @@ the run watcher, `<working_dir>/_ngt_watch_emitted.log` for a file watcher,
   back-to-back files are handed out one `poll_interval` apart, not instantly. Found live — before the
   fix, a poll that saw two new files at once processed one and permanently lost the other (and then
   looped forever on it, never writing `runEnd.log`).
-- **The process DAGs never reach `max_active_runs` (mandatory: 1000).** At its limit an
-  asset-triggered DAG is deferred, and when it's next due Airflow 3.3.1 creates one run for the
-  events up to its queue entry's time, then deletes the entry: events that came during the deferral
-  are never consumed. Found live on daq-dev (2026-11-15): 14 real files, one per lumisection, kept
-  10 runs open (their harvests, per file then, ran one at a time), and the last 3 files got no run.
-  The scheduler's `parallelism` and each DAG's `max_active_tasks` bound what runs at once instead.
+- **On 3.3.1, the process DAGs must never reach `max_active_runs` (1000 there; 32 on 3.4).** At its
+  limit an asset-triggered DAG is deferred, and when it's next due Airflow 3.3.1 creates one run for
+  the events up to its queue entry's time, then deletes the entry: events that came during the
+  deferral are never consumed. Found live on daq-dev (2026-11-15): 14 real files, one per
+  lumisection, kept 10 runs open (their harvests, per file then, ran one at a time), and the last 3
+  files got no run. The scheduler's `parallelism` and each DAG's `max_active_tasks` bound what runs at
+  once instead. Airflow 3.4 queues one row per event, and with `batch_asset_events=False` makes a run
+  per event, oldest first, as `max_active_runs` frees: the limit is a real bound there.
 - **The harvest DAGs run `harvest.max_active_runs` at once (1 by default), the upload DAGs one at a
-  time** (§4), so on 3.3.1 they defer, and some events wake no run of their own. That loses nothing,
-  as each run plans from the disk, where what the event announced already is; only a run's consumed
-  events in the UI can be off. Airflow 3.4's `batch_asset_events` makes them exact.
+  time** (§4). On 3.4 a run takes every event queued while the last one was going
+  (`batch_asset_events=True`). On 3.3.1 they defer, and some events wake no run of their own. That
+  loses nothing, as each run plans from the disk, where what the event announced already is; only a
+  run's consumed events in the UI can be off.
 - **A file handed out and never announced holds its run open, for a while.** The planner counts it in
   flight until its done marker, so a process DAG run that never reaches `announce`, or a file event
   lost between the watcher's watermark and the scheduler, keeps the run from its run-end window and

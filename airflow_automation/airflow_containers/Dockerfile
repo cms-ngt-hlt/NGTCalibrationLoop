@@ -1,4 +1,4 @@
-# The Airflow prototype as one image: Airflow 3.3.1 plus this repo's DAGs, library and fake
+# The Airflow prototype as one image: Airflow 3.4.0 plus this repo's DAGs, library and fake
 # OMS/EOS/CMSSW toolchain, at the same relative paths as in a checkout. Every way of running it
 # (onepod/, compose/) uses this image, differing only in the command and environment each
 # container gets. Build it with the repo root as context; see README.md next to this file.
@@ -8,19 +8,17 @@
 # drivers and no FAB, so psycopg2, asyncpg and the FAB provider (what onepod/ logs in with) are
 # added, at the versions Airflow's own constraints pin. So is the Kubernetes provider: on a cluster,
 # the process DAGs can run each step in a pod of another image, a CMSSW one (KubernetesPodOperator).
-ARG AIRFLOW_BASE_IMAGE=apache/airflow:slim-3.3.1-python3.12
+ARG AIRFLOW_BASE_IMAGE=apache/airflow:slim-3.4.0-python3.12
 FROM ${AIRFLOW_BASE_IMAGE}
 
 RUN pip install --no-cache-dir "apache-airflow==${AIRFLOW_VERSION}" apache-airflow-providers-fab \
       apache-airflow-providers-cncf-kubernetes psycopg2-binary asyncpg --constraint "${HOME}/constraints.txt"
 
-# Security fixes released since Airflow's constraints were pinned, which Harbor's scan (Trivy) found on
-# 2026-11-09: each at the first version that fixes it, as long as what requires it allows that, which
-# pip check makes sure of. uv and prek (a pre-commit runner, with a uv of its own) only build and lint;
-# nothing in a container runs them.
-RUN pip install --no-cache-dir PyJWT==2.15.0 certifi==2026.10.18 dnspython==2.9.0 Mako==1.4.2 \
-      msgpack==1.2.3 sqlparse==0.6.0 urllib3==2.8.0 Werkzeug==3.1.9 \
-    && pip uninstall --yes uv \
+# 3.4.0's constraints already have the security fixes Harbor's scan (Trivy) found in the 3.3.1 image on
+# 2026-11-09 (PyJWT, certifi, dnspython, Mako, msgpack, sqlparse, urllib3, Werkzeug), which this image
+# installed on top of them until then. uv and prek (a pre-commit runner, with a uv of its own) only
+# build and lint; nothing in a container runs them.
+RUN pip uninstall --yes uv \
     && rm -rf "${HOME}/.local/share/uv" "${HOME}/.local/bin/prek" \
     && pip check
 
@@ -40,16 +38,15 @@ USER root
 # Without the clients Airflow's image installs for other uses, which nothing here runs, and which bring
 # most of the vulnerabilities without a fix yet: ssh, rsync, git, wget, sudo, GnuPG (apt checks signatures
 # with gpgv, which stays), the MariaDB, SQLite, LDAP and MS ODBC clients, the Docker CLI, and the libraries
-# only they link. SQLite's library too: Python's sqlite3 needs it, but Airflow only imports that for a
-# SQLite database, and every container here has Postgres (without a database URL, Airflow defaults to
-# SQLite and stops at that import). Not apt's autoremove: dpkg doesn't know what Airflow's own Python
-# links (libexpat1, ncurses). Debian's sudo refuses to go while root has no password, unless forced.
-RUN SUDO_FORCE_REMOVE=yes apt-get purge --yes openssh-client libfido2-1 libcbor0.8 rsync libpopt0 git \
-      git-man liberror-perl libcurl3-gnutls wget sudo gnupg gnupg2 gnupg-l10n gnupg-utils gpg gpg-agent \
-      gpg-wks-client gpg-wks-server gpgconf gpgsm dirmngr pinentry-curses libassuan0 libksba8 libnpth0 \
-      sqlite3 libsqlite3-0 ldap-utils mariadb-client mariadb-client-core libmariadb3 libmariadb3-compat \
-      mariadb-common mysql-common libconfig-inifiles-perl libedit2 msodbcsql18 unixodbc odbcinst \
-      libodbcinst2 unixodbc-common docker-ce-cli \
+# only they link, by their names in Debian 13, which 3.4.0's image is built on (Docker's hardened one).
+# SQLite's library stays: Debian 13's util-linux needs it, through liblastlog2-2. Not apt's autoremove:
+# dpkg doesn't know what Airflow's own Python links (libexpat1, ncurses). Debian's sudo refuses to go
+# while root has no password, unless forced.
+RUN SUDO_FORCE_REMOVE=yes apt-get purge --yes openssh-client libfido2-1 libcbor0.10 rsync libpopt0 git \
+      liberror-perl wget sudo gnupg gnupg2 gnupg-l10n gpg gpg-agent gpgconf gpgsm dirmngr pinentry-curses \
+      libassuan9 libksba8 libnpth0t64 sqlite3 ldap-utils mariadb-client mariadb-client-core libmariadb3 \
+      libmariadb3-compat mariadb-common mysql-common libconfig-inifiles-perl libedit2 msodbcsql18 unixodbc \
+      odbcinst libodbcinst2 unixodbc-common docker-ce-cli \
     && rm /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/mariadb.list \
       /etc/apt/sources.list.d/mssql-release.list
 # Debian's security updates since Airflow built its image. Only a build that doesn't reuse this layer

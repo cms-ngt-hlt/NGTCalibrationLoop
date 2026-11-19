@@ -666,7 +666,7 @@ calibration nodes (real OMS, real EOS/kerberos, real CMSSW, real condDB) is a se
 not-yet-done step; see "Deploying on the calibration nodes" below for what that would involve.
 The FSM scripts above remain the "functioning" version used for the demonstrator in the 2025
 data taking; this Airflow-based version (migrated from its original Airflow 2.10.5
-implementation to Airflow 3.3.1) is the planned improvement for 2026 data-taking.
+implementation to Airflow 3.3.1, then 3.4.0) is the planned improvement for 2026 data-taking.
 
 ## Setting up and running Airflow
 
@@ -674,17 +674,18 @@ This is the setup on a bare host, for working on the DAGs; to run it in containe
 venv or Postgres on the host, see "Running Airflow in containers" below.
 
 Airflow has no official Windows support -- run it from a Linux host (WSL works fine on
-Windows). This repo targets **Airflow 3.3.1** on Python 3.12, with `LocalExecutor` (real task
-parallelism across the DAGs) against a local Postgres instance. Airflow 3 has dropped
-`SequentialExecutor`, and 3.3.1 runs `LocalExecutor` on SQLite too, in WAL mode with tasks in
+Windows). This repo targets **Airflow 3.4.0** on Python 3.12, with `LocalExecutor` (real task
+parallelism across the DAGs) against a local Postgres instance. The DAGs also run on 3.3.1, without
+3.4's asset-event batching and rate limit (see watch_asset_scheduling_design.md). Airflow 3 has
+dropped `SequentialExecutor`, and runs `LocalExecutor` on SQLite too, in WAL mode with tasks in
 parallel, but Airflow's docs keep SQLite for development and every setup here uses Postgres.
 
 ```bash
 # 1. Airflow venv (separate from the repo's .venv used for plain pytest)
 python3 -m venv ~/airflow3-ngt-venv
 source ~/airflow3-ngt-venv/bin/activate
-pip install "apache-airflow==3.3.1" \
-  --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.3.1/constraints-3.12.txt"
+pip install "apache-airflow==3.4.0" \
+  --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.4.0/constraints-3.12.txt"
 pip install psycopg2-binary asyncpg    # asyncpg: Airflow 3 also opens an async
                                         # engine against the metadata DB
 pip install -e .                       # ngt_calibration_loop, used by the DAGs
