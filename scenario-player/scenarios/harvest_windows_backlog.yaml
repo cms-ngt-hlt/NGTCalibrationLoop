@@ -1,0 +1,37 @@
+# One run harvested on a fixed grid of 4-LS windows, one IOV each. Its first harvest fails once, so the files keep
+# coming while it waits for its retry, and the next pass harvests the windows that piled up, several at once.
+runs:
+  - calibrations: [SiStripBad]
+    run: 398900
+    start_offset: 0
+    lumisections:
+      - {ls: 1, after: 0}
+      - {ls: 2, after: 10}
+      - {ls: 3, after: 10}
+      - {ls: 4, after: 10}
+      - {ls: 5, after: 10}
+      - {ls: 6, after: 10}
+      - {ls: 7, after: 10}
+      - {ls: 8, after: 10}
+      - {ls: 9, after: 10}
+      - {ls: 10, after: 10}
+      - {ls: 11, after: 10}
+      - {ls: 12, after: 10}
+    end_after: 30
+
+calibration_config:
+  SiStripBad:
+    step_4_config:
+      harvest: {size: 4, trigger_interval: 4, trigger_interval_strict: true, min_available_percent: [100]}
+      upload: {iov: lumi}
+
+faults:
+  - {target: cmsrun, mode: exit_code, exit_code: 1, calibration: SiStripBad, run: 398900, step: step4, at: 0}
+
+expect:
+  settle_timeout: 1200
+  quiet_for: 90
+  payloads:
+    - {calibration: SiStripBad, run: 398900, lumisections: 1-4}
+    - {calibration: SiStripBad, run: 398900, lumisections: 5-8}
+    - {calibration: SiStripBad, run: 398900, lumisections: 9-12}

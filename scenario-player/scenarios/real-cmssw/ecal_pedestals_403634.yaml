@@ -16,10 +16,10 @@ calibration_config:
           - 'process.PoolDBOutputService.toPut[0].tag = cms.string("EcalPedestals_NGTDemonstrator")'
           - 'process.ECALpedestalPCLHarvester.threshChannelsAnalyzed = 0.1'
 
-# A real payload: its lumisections are what the library's lineage beside it says.
+# A real payload: its lumisections are what the library's lineage beside it says. The run's end adds nothing to it.
 expect:
   settle_timeout: 1800
   quiet_for: 60
-  allow_extra: {before: true, after: true}
+  allow_extra: {before: true}
   payloads:
     - {calibration: EcalPedestals, run: 403634, lumisections: 1246-1259}

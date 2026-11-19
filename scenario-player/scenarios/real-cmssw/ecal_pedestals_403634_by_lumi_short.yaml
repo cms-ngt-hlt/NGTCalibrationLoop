@@ -21,11 +21,10 @@ calibration_config:
 
 # -1: a payload whatever share of the crystals has enough entries. The first 4 lumisections' calibration events reach
 # no EB crystal, so any other threshold leaves none; channels without enough keep their old pedestals. The last
-# harvest covers all 4.
+# harvest covers all 4, and nothing repeats an upload, or follows it.
 expect:
   settle_timeout: 1200
   quiet_for: 120
-  allow_duplicates: true
-  allow_extra: {before: true, after: true}
+  allow_extra: {before: true}
   payloads:
     - {calibration: EcalPedestals, run: 403634, lumisections: 1246-1249}

@@ -1,0 +1,33 @@
+# One run harvested in rolling windows of 4 LS (the Airflow design's harvest planner): each window ends at the newest
+# LS, and is harvested again once all of its LS are in.
+runs:
+  - calibrations: [EcalPedestals]
+    run: 398700
+    start_offset: 0
+    lumisections:
+      - {ls: 51, after: 0}
+      - {ls: 52, after: 15}
+      - {ls: 53, after: 15}
+      - {ls: 54, after: 15}
+      - {ls: 55, after: 15}
+      - {ls: 56, after: 15}
+      - {ls: 57, after: 15}
+      - {ls: 58, after: 15}
+      - {ls: 59, after: 15}
+      - {ls: 60, after: 15}
+      - {ls: 61, after: 15}
+      - {ls: 62, after: 15}
+    end_after: 30
+
+calibration_config:
+  EcalPedestals:
+    step_4_config:
+      harvest: {size: 4, trigger_interval: 4, min_available_percent: [50, 100]}
+
+# One IOV per run: the last upload is the newest window's, complete, and none repeats an earlier one.
+expect:
+  settle_timeout: 900
+  quiet_for: 60
+  allow_extra: {before: true}
+  payloads:
+    - {calibration: EcalPedestals, run: 398700, lumisections: 59-62}

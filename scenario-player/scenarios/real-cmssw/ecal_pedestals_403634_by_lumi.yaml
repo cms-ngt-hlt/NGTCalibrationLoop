@@ -31,11 +31,10 @@ calibration_config:
 
 # The calibration events reach different crystals in different lumisections, and none in EB in the first four, so the
 # early harvests write no payload. The last, over all 14, reaches 16.5% of EB as the whole file does, above the lowered
-# threshold. A long quiet_for, as harvests keep coming for minutes.
+# threshold. Each harvest adds to the one before, so nothing repeats an upload, or follows the one of all 14.
 expect:
   settle_timeout: 2400
   quiet_for: 180
-  allow_duplicates: true
-  allow_extra: {before: true, after: true}
+  allow_extra: {before: true}
   payloads:
     - {calibration: EcalPedestals, run: 403634, lumisections: 1246-1259}
