@@ -1,5 +1,5 @@
-"""Tests for ngt_calibration_loop.run_step: one step of the per-file pipeline as one call (prepare, run the job
-script, finalize), the result each step leaves in the run's working directory for the next, "nothing to do", Step 4's
+"""Tests for ngt_calibration_loop.run_step: one step of the pipeline as one call (prepare, run the job script,
+finalize), the result Steps 2 and 3 leave in the run's working directory for the next, "nothing to do", Step 4's
 planned batches (their harvest, their upload, and what each records in its job directory), and the command line that
 runs a step outside Airflow. Job launches are recorded by the job_runner fixture and EOS is fake_eos (see
 conftest.py), so nothing runs cmsRun.
@@ -65,10 +65,14 @@ def test_one_file_through_every_step_each_taking_the_previous_ones_result(isolat
 
     result3 = run_step.step3_alca(CALIBRATION, RUN, file_path)
     alca_output = _alca_output(result3["step3_job_dir"])
+    run_step.mark_file_done(CALIBRATION, RUN, file_path, "ok")
 
-    result4 = run_step.step4_harvest(CALIBRATION, RUN, file_path)
-    assert result4 == {"harvested_files": [str(alca_output)]}
-    run_step.step4_upload(CALIBRATION, RUN, file_path)
+    # Step 4: the batch the planner plans for it, harvested and uploaded.
+    ((run, job_dir),) = harvest_plan.plan_calibration(CALIBRATION)
+    assert harvest_plan.read_record(job_dir).files == {str(alca_output)}
+    _harvester_writes(Path(job_dir))
+    run_step.harvest_batch(CALIBRATION, run, job_dir)
+    run_step.upload_batch(CALIBRATION, run, job_dir)
 
     scripts = [call["script_name"] for call in job_runner]
     assert scripts[0].startswith("cmsDriver_") and scripts[1:] == ["ALCAOUTPUT.sh", "HARVESTING.sh", "UPLOAD.sh"]
@@ -97,51 +101,6 @@ def test_step3_has_nothing_to_do_without_a_step2_result_for_its_file(isolated_en
     with pytest.raises(run_step.NothingToDo, match="Step 2 recorded no output"):
         run_step.step3_alca(CALIBRATION, RUN, "/eos/never/processed.root")
     assert len(job_runner) == 0
-
-
-def test_step4_upload_uploads_what_its_harvest_harvested_not_a_recomputed_set(isolated_env, job_runner):
-    """Found live: the job directory is a hash of the harvested set, which grows as Step 3 delivers more ALCARECO
-    files. An upload that recomputed it after another file arrived uploaded from a directory whose harvest hadn't
-    run."""
-    ctx = _seed_run()
-    _alca_output(ctx.working_dir / "alcaPromptJob_aaaaaaaaaa")
-    run_step.step4_harvest(CALIBRATION, RUN, "file-a")
-    harvest_dir = job_runner[-1]["cwd"]
-
-    _alca_output(ctx.working_dir / "alcaPromptJob_bbbbbbbbbb")  # Step 3 delivers another one before the upload
-    run_step.step4_upload(CALIBRATION, RUN, "file-a")
-
-    assert job_runner[-1]["script_name"] == "UPLOAD.sh"
-    assert job_runner[-1]["cwd"] == harvest_dir
-
-
-def test_a_harvest_with_nothing_new_leaves_its_upload_nothing_to_do(isolated_env, job_runner):
-    """A step clears its earlier result before it starts, so a later step never reads one this pass didn't
-    produce: here, re-uploading an old payload."""
-    ctx = _seed_run()
-    _alca_output(ctx.working_dir / "alcaPromptJob_aaaaaaaaaa")
-    run_step.step4_harvest(CALIBRATION, RUN, "file-a")
-    run_step.step4_upload(CALIBRATION, RUN, "file-a")
-    launched = len(job_runner)
-
-    with pytest.raises(run_step.NothingToDo, match="Nothing new"):
-        run_step.step4_harvest(CALIBRATION, RUN, "file-a")
-    with pytest.raises(run_step.NothingToDo, match="Nothing harvested"):
-        run_step.step4_upload(CALIBRATION, RUN, "file-a")
-    assert len(job_runner) == launched
-
-
-def test_a_harvest_without_a_payload_is_nothing_to_do_and_leaves_the_upload_nothing(isolated_env, job_runner):
-    ctx = _seed_run()
-    _alca_output(ctx.working_dir / "alcaPromptJob_aaaaaaaaaa")
-    job_runner.queue_failure(returncode=step4.NO_PAYLOAD_EXIT_CODE, match="HARVESTING")
-
-    with pytest.raises(run_step.NothingToDo, match="No payload yet"):
-        run_step.step4_harvest(CALIBRATION, RUN, "file-a")
-    with pytest.raises(run_step.NothingToDo, match="Nothing harvested"):
-        run_step.step4_upload(CALIBRATION, RUN, "file-a")
-    # Nothing was recorded as harvested, so the run's next file harvests everything again.
-    assert run_step.step4_harvest(CALIBRATION, RUN, "file-b")["harvested_files"]
 
 
 def test_the_command_line_prints_the_result_or_exits_99_with_nothing_to_do(isolated_env, fake_eos, job_runner, capsys):

@@ -97,7 +97,7 @@ MAX_ATTEMPTS = 8
 # How many failed uploads of a payload before it's given up: two upload DAG runs' worth (UPLOAD_RETRY_KWARGS).
 MAX_UPLOAD_FAILURES = 10
 # How long after its start a run that has ended stops waiting for files in flight: step_4_config.timeoutSeconds, as
-# the per-file Step 4 has it (step4.DEFAULT_TIMEOUT_SECONDS).
+# the original loops' Step 4 has it (step4.DEFAULT_TIMEOUT_SECONDS).
 DEFAULT_TIMEOUT_SECONDS = 8 * 60 * 60
 
 # In a run's directory.
@@ -666,8 +666,8 @@ def gather_run_state(calibration, run_number):
 
 
 def _timed_out(working_dir, calib_config):
-    """Whether step_4_config.timeoutSeconds have passed since the run's start (runStart.log), as the per-file Step 4
-    counts them: then files still in flight, whose done marker may never come, stop holding the run's end back."""
+    """Whether step_4_config.timeoutSeconds have passed since the run's start (runStart.log), as the original loops'
+    Step 4 counts them: then files still in flight, whose done marker may never come, stop holding the run's end back."""
     try:
         start = datetime.fromisoformat(Path(working_dir, RUN_START_LOG_NAME).read_text(encoding="utf-8").strip())
     except (OSError, ValueError):

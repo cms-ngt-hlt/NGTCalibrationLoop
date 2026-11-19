@@ -866,7 +866,6 @@ $DATA_BASE_PATH/{calibration}/
     ├── allLSProcessed.log              # Step 2: incrementally-updated processed-LS log
     ├── expectedOutputs.log             # Step 2: expected Step 2 outputs
     ├── allStep2FilesProcessed.log      # Step 3: incrementally-updated processed-files log
-    ├── allStep3FilesProcessed.log      # Step 4: rewritten each cycle with the full harvested set
     │
     ├── alcaPromptJob_run*_LS*_<hash>/  # Step 3: one ALCA job per distinct input-file batch
     │   ├── ALCAOUTPUT.sh

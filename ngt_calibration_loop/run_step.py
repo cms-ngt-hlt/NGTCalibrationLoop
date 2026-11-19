@@ -1,25 +1,24 @@
 """One step of the pipeline as one call: prepare, run the job script, finalize.
 
-The Airflow DAG design (airflow_automation/airflow_dags/ngt_dags_watch.py) runs every input file through Step 2,
-Step 3, Step 4's harvest and Step 4's upload, one task each. What each of those does -- rebuild the run's context
-from disk, decide whether there's anything to do, write the job script, run it, record what was processed -- lives
-here rather than in the DAGs, so the same code runs wherever the step runs: in an Airflow worker (the DAGs'
-callables call these functions), in a pod of another image, such as a CMSSW one
+The Airflow DAG design (airflow_automation/airflow_dags/ngt_dags_watch.py) runs every input file through Step 2 and
+Step 3, one task each, and Step 4 as the batches its harvest planner plans (harvest_plan.py). What each of those does
+-- rebuild the run's context from disk, decide whether there's anything to do, write the job script, run it, record
+what was processed -- lives here rather than in the DAGs, so the same code runs wherever the step runs: in an Airflow
+worker (the DAGs' callables call these functions), in a pod of another image, such as a CMSSW one
 (`python3 -m ngt_calibration_loop.run_step <step> --calibration ... --run ... --file ...`), or in a test.
 
-A step hands the next one its result through a small JSON file in the run's working directory
+Steps 2 and 3 hand each other their results through a small JSON file in the run's working directory
 (`.ngt-results/<step>-<key>.json`, keyed by the input file), not through the engine, so a step that ran in a pod
 needs no channel back to Airflow. Each step removes its own previous result before it starts, so a later step only
 ever reads what this pass produced. A step that finds nothing to do raises NothingToDo, which the command line
-reports as exit code 99 and the DAGs turn into a skip: so does a harvest whose harvester wrote no payload, too few
-entries so far.
+reports as exit code 99 and the DAGs turn into a skip. mark_file_done tells the planner that a file's pass through
+the steps is over.
 
-Step 4 also runs as the batches the harvest planner plans (harvest_plan.py), one job directory each: harvest_batch
-harvests one, and upload_batch uploads its payload (`... harvest_batch --calibration ... --run ... --batch <job dir>`).
-They record their outcome in the job directory itself, result.json and uploaded.json, and once it's there they return
-it rather than run again, so that a retry after a pod finished does nothing twice. A harvest without a payload is an
-outcome like any other there, not nothing to do. mark_file_done tells the planner that a file's pass through the
-steps is over.
+Step 4's batches, one job directory each: harvest_batch harvests one, and upload_batch uploads its payload
+(`... harvest_batch --calibration ... --run ... --batch <job dir>`). They record their outcome in the job directory
+itself, result.json and uploaded.json, and once it's there they return it rather than run again, so that a retry
+after a pod finished does nothing twice. A harvest without a payload, too few entries so far, is an outcome like any
+other there, not nothing to do.
 """
 
 import argparse
@@ -102,50 +101,6 @@ def step3_alca(calibration, run_number, file_path):
     step3.finalize_cycle(ctx, job, step3.CycleDecision(action="batch", files_to_process={step2_output}))
     logging.info(f"[{calibration} run {run_number}] Step 3 produced ALCARECO from {step2_output}")
     return _write_result(ctx.working_dir, "step3_alca", file_path, {"step3_job_dir": str(job.job_dir)})
-
-
-def step4_harvest(calibration, run_number, file_path):
-    """Step 4's harvest over every ALCARECO file accumulated for the run so far (step4.py's own behaviour)."""
-    ctx = step4.build_run_context(calibration, str(run_number))
-    _clear_result(ctx.working_dir, "step4_harvest", file_path)
-    decision = step4.check_files_for_processing(ctx)
-    if decision.action == "wait":
-        raise NothingToDo("Nothing new for Step 4 to harvest yet")
-
-    job = step4.prepare_harvesting_job(ctx, decision.files_to_process)
-    if job is None:
-        raise NothingToDo("Nothing to harvest (input files vanished)")
-    try:
-        step4.run_harvesting_job(job)
-    except step4.NoPayload as exc:
-        # Nothing recorded, so the upload has nothing to do; the run's next file harvests everything again.
-        raise NothingToDo(f"No payload yet: {exc}") from exc
-    harvested = sorted(str(p) for p in job.input_files)
-    logging.info(f"[{calibration} run {run_number}] Step 4 harvested {len(harvested)} accumulated file(s)")
-    return _write_result(ctx.working_dir, "step4_harvest", file_path, {"harvested_files": harvested})
-
-
-def step4_upload(calibration, run_number, file_path):
-    """Upload the payload this file's harvest produced.
-
-    The harvested set comes from step4_harvest's result, never from recomputing it. The job directory is named after
-    a hash of that set, and the set grows as Step 3 keeps delivering ALCARECO files, so a recomputed one could name a
-    directory whose harvest hasn't run (found live: an upload of a payload covering no lumisections), or another
-    harvest's payload.
-    """
-    ctx = step4.build_run_context(calibration, str(run_number))
-    _clear_result(ctx.working_dir, "step4_upload", file_path)
-    harvested = (read_result(ctx.working_dir, "step4_harvest", file_path) or {}).get("harvested_files")
-    if not harvested:
-        raise NothingToDo("Nothing harvested for Step 4 to upload")
-
-    job = step4.prepare_harvesting_job(ctx, {Path(p) for p in harvested})
-    if job is None:
-        raise NothingToDo("Nothing to upload (harvested files vanished)")
-    step4.upload_conditions(job)
-    step4.finalize_cycle(ctx, job, step4.CycleDecision(action="batch", files_to_process=job.input_files))
-    logging.info(f"[{calibration} run {run_number}] Step 4 uploaded conditions")
-    return _write_result(ctx.working_dir, "step4_upload", file_path, {"payload": str(job.job_dir / job.final_db_name)})
 
 
 def harvest_batch(calibration, run_number, job_dir):
@@ -249,8 +204,6 @@ def mark_file_done(calibration, run_number, file_path, status):
 STEPS = {
     "step2_express": step2_express,
     "step3_alca": step3_alca,
-    "step4_harvest": step4_harvest,
-    "step4_upload": step4_upload,
 }
 # Step 4's planned batches, given a batch's job directory.
 BATCH_STEPS = {

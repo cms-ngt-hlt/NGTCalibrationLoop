@@ -566,7 +566,7 @@ def test_under_iov_lumi_each_window_uploads_its_newest_payload_at_its_own_since(
     "calibration, run, upload_policy, since",
     [
         (CALIBRATION, RUN, BY_RUN, RUN),
-        (CALIBRATION, str(RUN), BY_RUN, str(RUN)),  # the per-file Step 4's, as its metadata has always had it
+        (CALIBRATION, str(RUN), BY_RUN, str(RUN)),  # prepare_harvesting_job's default, as it has always been
         ("BeamSpot", RUN, BY_RUN, None),
         ("BeamSpot", str(RUN), BY_LUMI, RUN << 32 | 1246),
     ],
@@ -866,7 +866,7 @@ def test_a_handed_out_line_cut_short_by_a_crash_loses_only_itself(tmp_path):
 
 
 def test_a_run_times_out_its_timeout_seconds_after_its_start(isolated_env):
-    """step_4_config.timeoutSeconds, 8 h by default, as the per-file Step 4 counts them."""
+    """step_4_config.timeoutSeconds, 8 h by default, as the original loops' Step 4 counts them."""
     _latched_run(isolated_env, started=datetime.now(timezone.utc) - timedelta(hours=9))
     assert harvest_plan.gather_run_state(CALIBRATION, RUN).timed_out
 

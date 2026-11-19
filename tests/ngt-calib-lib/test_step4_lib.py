@@ -1,24 +1,19 @@
-"""Tests for ngt_calibration_loop.step4: recursively discovering Step 3
-ALCARECO outputs across alcaPromptJob* subdirectories, the "reprocess
-everything, not just what's new" harvesting behavior (unlike Step 2/3), and
-the harvesting job prep / run / upload / finalize cycle -- including the split
-between run_harvesting_job and upload_conditions as two independently-retryable
-steps.
-
-1:1 behavioral port of the old tests/fsm-loops/test_step4.py.
+"""Tests for ngt_calibration_loop.step4: the harvesting job's prep, run and upload -- including the split
+between run_harvesting_job and upload_conditions as two independently-retryable steps. What a harvest covers is the
+harvest planner's (test_harvest_plan.py); the original FSM's own decision, which re-harvested everything available
+every cycle, is in test_original_fsm_only.py.
 """
 
 import json
 import os
 import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import yaml
 from support import stand_in_cmssw
 
-from ngt_calibration_loop import shell, step4
+from ngt_calibration_loop import harvest_plan, shell, step4
 
 CALIBRATION = "EcalPedestals"
 WITNESS_NAME = "ecalPedsStep3_job.txt"
@@ -38,6 +33,11 @@ def _patch_calib_yaml(isolated_env, calibration, **step_4_config_overrides):
 
 def _run_dir(isolated_env, run_number):
     return isolated_env.data_dir / CALIBRATION / f"run{run_number}"
+
+
+def _step3_outputs(ctx):
+    """The run's Step 3 outputs, as the harvest planner finds them (harvest_plan.step3_outputs)."""
+    return harvest_plan.step3_outputs(ctx.working_dir, ctx.calib_config)
 
 
 def _seed_step3_job_output(run_dir, job_name, create_root_file=True):
@@ -72,117 +72,16 @@ def test_build_run_context_points_at_the_run_directory(isolated_env):
     assert Path(ctx.working_dir) == run_dir
 
 
-# --- Step 3 file discovery (recursive, across alcaPromptJob* dirs) --------------------
-
-
-def test_check_files_for_processing_finds_files_recursively(isolated_env):
-    run_dir = _run_dir(isolated_env, 398600)
-    run_dir.mkdir(parents=True)
-    ctx = step4.build_run_context(CALIBRATION, "398600")
-    _seed_step3_job_output(run_dir, "alcaPromptJob000")
-
-    decision = step4.check_files_for_processing(ctx)
-
-    assert decision.action == "batch"
-    assert len(decision.files_to_process) == 1
-    (only_file,) = decision.files_to_process
-    assert only_file == run_dir / "alcaPromptJob000" / ROOT_NAME
-
-
 def test_witness_file_without_matching_root_file_is_dropped_at_prepare_time(isolated_env):
     run_dir = _run_dir(isolated_env, 398600)
     run_dir.mkdir(parents=True)
     ctx = step4.build_run_context(CALIBRATION, "398600")
     _seed_step3_job_output(run_dir, "alcaPromptJob000", create_root_file=False)
 
-    decision = step4.check_files_for_processing(ctx)
-    job_spec = step4.prepare_harvesting_job(ctx, decision.files_to_process)
+    files = _step3_outputs(ctx)
+    job_spec = step4.prepare_harvesting_job(ctx, files)
 
     assert job_spec is None
-
-
-def test_reprocesses_all_files_not_just_new_ones(isolated_env, job_runner):
-    """Distinguishing behavior vs. Step2/Step3: every time a new ALCARECO file
-    shows up, ALL previously-harvested files are queued again too, since more
-    statistics improve the payload even for already-uploaded conditions."""
-    run_dir = _run_dir(isolated_env, 398600)
-    run_dir.mkdir(parents=True)
-    ctx = step4.build_run_context(CALIBRATION, "398600")
-    _seed_step3_job_output(run_dir, "alcaPromptJob000")
-
-    # First harvesting round: only job000's output exists.
-    decision_1 = step4.check_files_for_processing(ctx)
-    assert decision_1.action == "batch"
-    job_spec_1 = step4.prepare_harvesting_job(ctx, decision_1.files_to_process)
-    step4.run_harvesting_job(job_spec_1)
-    step4.upload_conditions(job_spec_1)
-    step4.finalize_cycle(ctx, job_spec_1, decision_1)
-    assert job_spec_1.input_files == {run_dir / "alcaPromptJob000" / ROOT_NAME}
-
-    # A second ALCA job appears.
-    _seed_step3_job_output(run_dir, "alcaPromptJob001")
-
-    decision_2 = step4.check_files_for_processing(ctx)
-    # files_to_process is *everything* available, not just job001's file.
-    assert decision_2.files_to_process == {
-        run_dir / "alcaPromptJob000" / ROOT_NAME,
-        run_dir / "alcaPromptJob001" / ROOT_NAME,
-    }
-
-    job_spec_2 = step4.prepare_harvesting_job(ctx, decision_2.files_to_process)
-    assert job_spec_2.input_files == {
-        run_dir / "alcaPromptJob000" / ROOT_NAME,
-        run_dir / "alcaPromptJob001" / ROOT_NAME,
-    }
-
-
-def test_no_new_files_run_ended_moves_to_final(isolated_env):
-    run_dir = _run_dir(isolated_env, 398600)
-    run_dir.mkdir(parents=True)
-    ctx = step4.build_run_context(CALIBRATION, "398600")
-    (run_dir / "runEnd.log").touch()
-
-    decision = step4.check_files_for_processing(ctx)
-
-    assert decision.action == "final"
-
-
-def test_no_new_files_run_ongoing_time_left_stays_waiting(isolated_env):
-    run_dir = _run_dir(isolated_env, 398600)
-    run_dir.mkdir(parents=True)
-    ctx = step4.build_run_context(CALIBRATION, "398600")
-
-    decision = step4.check_files_for_processing(ctx)
-
-    assert decision.action == "wait"
-
-
-def test_no_new_files_timeout_expired_moves_to_final(isolated_env):
-    run_dir = _run_dir(isolated_env, 398600)
-    run_dir.mkdir(parents=True)
-    ctx = step4.build_run_context(CALIBRATION, "398600")
-    ctx.start_time = datetime.now(timezone.utc) - timedelta(hours=9)  # > DEFAULT_TIMEOUT_SECONDS (8h)
-
-    decision = step4.check_files_for_processing(ctx)
-
-    assert decision.action == "final"
-
-
-def test_timeout_seconds_is_configurable_per_calibration(isolated_env):
-    """See test_step2_lib.py's equivalent test / step4.py's
-    DEFAULT_TIMEOUT_SECONDS for why the live-test setup needs this."""
-    _patch_calib_yaml(isolated_env, CALIBRATION, timeoutSeconds=5)
-
-    run_dir = _run_dir(isolated_env, 398600)
-    run_dir.mkdir(parents=True)
-    ctx = step4.build_run_context(CALIBRATION, "398600")
-    assert ctx.timeout_seconds == 5
-
-    # 1 minute old: past the tiny 5s override, but well inside the 8h
-    # production default -- proves the override actually governs this.
-    ctx.start_time = datetime.now(timezone.utc) - timedelta(minutes=1)
-    decision = step4.check_files_for_processing(ctx)
-    assert decision.action == "final"
 
 
 # --- Harvesting job prep / run / upload / finalize ------------------------------------
@@ -194,10 +93,10 @@ def test_prepare_writes_metadata_and_script(isolated_env, job_runner):
     ctx = step4.build_run_context(CALIBRATION, "398600")
     _seed_step3_job_output(run_dir, "alcaPromptJob000")
 
-    decision = step4.check_files_for_processing(ctx)
-    assert decision.action == "batch"
+    files = _step3_outputs(ctx)
+    assert files
 
-    job_spec = step4.prepare_harvesting_job(ctx, decision.files_to_process)
+    job_spec = step4.prepare_harvesting_job(ctx, files)
     assert job_spec is not None
     assert job_spec.job_dir.parent == run_dir
     assert job_spec.job_dir.name.startswith("harvestJob_run398600_")
@@ -218,8 +117,8 @@ def test_run_harvesting_job_then_upload_conditions_are_separate_calls(isolated_e
     run_dir.mkdir(parents=True)
     ctx = step4.build_run_context(CALIBRATION, "398600")
     _seed_step3_job_output(run_dir, "alcaPromptJob000")
-    decision = step4.check_files_for_processing(ctx)
-    job_spec = step4.prepare_harvesting_job(ctx, decision.files_to_process)
+    files = _step3_outputs(ctx)
+    job_spec = step4.prepare_harvesting_job(ctx, files)
 
     step4.run_harvesting_job(job_spec)
     assert len(job_runner) == 1
@@ -252,7 +151,7 @@ def test_the_harvest_tells_an_empty_payload_from_a_failure(isolated_env, tmp_pat
     run_dir.mkdir(parents=True)
     ctx = step4.build_run_context(CALIBRATION, "398600")
     _seed_step3_job_output(run_dir, "alcaPromptJob000")
-    job_spec = step4.prepare_harvesting_job(ctx, step4.check_files_for_processing(ctx).files_to_process)
+    job_spec = step4.prepare_harvesting_job(ctx, _step3_outputs(ctx))
 
     if outcome is None:
         step4.run_harvesting_job(job_spec)
@@ -272,7 +171,7 @@ def test_the_harvest_fails_without_its_release_area_instead_of_running_elsewhere
     run_dir.mkdir(parents=True)
     ctx = step4.build_run_context(CALIBRATION, "398600")
     _seed_step3_job_output(run_dir, "alcaPromptJob000")
-    job_spec = step4.prepare_harvesting_job(ctx, step4.check_files_for_processing(ctx).files_to_process)
+    job_spec = step4.prepare_harvesting_job(ctx, _step3_outputs(ctx))
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.setenv("OLDPWD", str(elsewhere))
@@ -291,7 +190,7 @@ def test_the_upload_runs_the_command_the_parameters_name(isolated_env, job_runne
     run_dir.mkdir(parents=True)
     ctx = step4.build_run_context(CALIBRATION, "398600")
     _seed_step3_job_output(run_dir, "alcaPromptJob000")
-    job_spec = step4.prepare_harvesting_job(ctx, step4.check_files_for_processing(ctx).files_to_process)
+    job_spec = step4.prepare_harvesting_job(ctx, _step3_outputs(ctx))
 
     step4.upload_conditions(job_spec)
 
@@ -306,8 +205,8 @@ def test_upload_retries_independently_of_harvesting(isolated_env, job_runner):
     run_dir.mkdir(parents=True)
     ctx = step4.build_run_context(CALIBRATION, "398600")
     _seed_step3_job_output(run_dir, "alcaPromptJob000")
-    decision = step4.check_files_for_processing(ctx)
-    job_spec = step4.prepare_harvesting_job(ctx, decision.files_to_process)
+    files = _step3_outputs(ctx)
+    job_spec = step4.prepare_harvesting_job(ctx, files)
     step4.run_harvesting_job(job_spec)
 
     job_runner.queue_failure()
@@ -330,8 +229,8 @@ def test_beamspot_metadata_has_no_since(isolated_env, job_runner):
     (job_dir / "beamSpotStep3_job.txt").touch()
     (job_dir / "PromptCalibProdBeamSpotHP.root").write_bytes(b"fake")
 
-    decision = step4.check_files_for_processing(ctx)
-    job_spec = step4.prepare_harvesting_job(ctx, decision.files_to_process)
+    files = _step3_outputs(ctx)
+    job_spec = step4.prepare_harvesting_job(ctx, files)
 
     metadata = json.loads((job_spec.job_dir / "NGTCalibBeamSpot.txt").read_text(encoding="utf-8"))
     assert metadata["since"] is None
@@ -382,8 +281,8 @@ def test_no_job_prepared_when_nothing_to_process(isolated_env, job_runner):
     ctx = step4.build_run_context(CALIBRATION, "398600")
     (run_dir / "runEnd.log").touch()
 
-    decision = step4.check_files_for_processing(ctx)
-    job_spec = step4.prepare_harvesting_job(ctx, decision.files_to_process)
+    files = _step3_outputs(ctx)
+    job_spec = step4.prepare_harvesting_job(ctx, files)
 
     assert job_spec is None
     assert job_runner == []
@@ -394,37 +293,9 @@ def test_same_batch_reprepared_reuses_same_job_dir(isolated_env, job_runner):
     run_dir.mkdir(parents=True)
     ctx = step4.build_run_context(CALIBRATION, "398600")
     _seed_step3_job_output(run_dir, "alcaPromptJob000")
-    decision = step4.check_files_for_processing(ctx)
+    files = _step3_outputs(ctx)
 
-    job_spec_1 = step4.prepare_harvesting_job(ctx, decision.files_to_process)
-    job_spec_2 = step4.prepare_harvesting_job(ctx, decision.files_to_process)
+    job_spec_1 = step4.prepare_harvesting_job(ctx, files)
+    job_spec_2 = step4.prepare_harvesting_job(ctx, files)
 
     assert job_spec_1.job_dir == job_spec_2.job_dir
-
-
-def test_finalize_writes_summary_log_covering_all_harvested_files(isolated_env, job_runner):
-    """Two-cycle scenario: a Step3 file is harvested while the run is still
-    ongoing (not final), then the run ends with nothing new to add, triggering
-    a final cycle covering everything harvested so far."""
-    run_dir = _run_dir(isolated_env, 398600)
-    run_dir.mkdir(parents=True)
-    ctx = step4.build_run_context(CALIBRATION, "398600")
-    _seed_step3_job_output(run_dir, "alcaPromptJob000")
-
-    decision_1 = step4.check_files_for_processing(ctx)
-    assert decision_1.action == "batch"
-    job_spec_1 = step4.prepare_harvesting_job(ctx, decision_1.files_to_process)
-    step4.run_harvesting_job(job_spec_1)
-    step4.upload_conditions(job_spec_1)
-    is_final_1 = step4.finalize_cycle(ctx, job_spec_1, decision_1)
-    assert is_final_1 is False
-
-    (run_dir / "runEnd.log").touch()
-    decision_2 = step4.check_files_for_processing(ctx)
-    assert decision_2.action == "final"
-    job_spec_2 = step4.prepare_harvesting_job(ctx, decision_2.files_to_process)
-    is_final_2 = step4.finalize_cycle(ctx, job_spec_2, decision_2)
-    assert is_final_2 is True
-
-    summary = (run_dir / "allStep3FilesProcessed.log").read_text(encoding="utf-8")
-    assert str(run_dir / "alcaPromptJob000" / ROOT_NAME) in summary

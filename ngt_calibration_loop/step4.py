@@ -1,24 +1,18 @@
 """Step 4 (ALCARECO -> Conditions) processing logic, ported from
 NGTLoopStep4.py's FSM.
 
-Two changes beyond the general stateless/idempotent-naming pattern shared
-with step3.py:
+What a harvest covers, and when, is the harvest planner's
+(harvest_plan.py): this module prepares and runs one harvest of the files it
+is given, and uploads a payload. The harvesting cmsRun job and the
+uploadConditions.py call used to be one bash script launched by one Popen.
+They're now two separate functions (run_harvesting_job / upload_conditions),
+so that each can be a task with a retry policy of its own -- a transient
+condDB upload failure retries without re-running ALCAHARVEST.
 
-- The harvesting cmsRun job and the uploadConditions.py call used to be one
-  bash script launched by one Popen. They're now two separate functions
-  (run_harvesting_job / upload_conditions), so that each can be a task with a
-  retry policy of its own -- a transient condDB upload failure retries without
-  re-running ALCAHARVEST.
-- "Already processed" here does NOT gate what gets harvested (Step 4
-  deliberately re-harvests *everything* available, every cycle -- more
-  statistics improve the payload even for already-uploaded conditions, see
-  NGTLoopStep4.py's CheckFilesForProcessing). It only gates whether there's
-  anything *new* worth triggering another harvest cycle over (`waiting`
-  below), so the processed-log is overwritten with the full current set each
-  cycle rather than appended to.
-
-The FSM's run-directory scan (`find_new_run`) is only needed by the original FSM
-and lives in original_fsm_only/step4.py.
+The FSM's own decision of what to harvest, every cycle (`check_files_for_processing`,
+which re-harvests everything available), and its run-directory scan
+(`find_new_run`) are only needed by the original FSM and live in
+original_fsm_only/step4.py.
 """
 
 import json
@@ -31,12 +25,10 @@ from typing import Optional
 
 from . import config, harvest_plan, lineage, shell
 
-MINIMUM_FILES_PER_BATCH = 1
 # Overridable per calibration (step_4_config.timeoutSeconds) -- see
 # step2.py's DEFAULT_MAX_LATCH_TIME_HOURS for why a live-test setup needs that.
 DEFAULT_TIMEOUT_SECONDS = 8 * 60 * 60
 
-PROCESSED_LOG_NAME = "allStep3FilesProcessed.log"
 RUN_END_LOG_NAME = "runEnd.log"
 RUN_START_LOG_NAME = "runStart.log"
 # HARVESTING.sh's exit code when cmsRun succeeded but the harvester wrote an empty payload: it had too few entries
@@ -65,12 +57,6 @@ class RunContext:
     cmssw_path: str
     cond_auth_path: str
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
-
-
-@dataclass
-class CycleDecision:
-    action: str  # "batch" | "final" | "wait"
-    files_to_process: set
 
 
 @dataclass
@@ -117,49 +103,6 @@ def build_run_context(calibration_name, run_number):
         cond_auth_path=cond_auth_path,
         timeout_seconds=calib_config["step_4_config"].get("timeoutSeconds", DEFAULT_TIMEOUT_SECONDS),
     )
-
-
-def _run_is_not_complete(working_dir):
-    return not (Path(working_dir) / RUN_END_LOG_NAME).exists()
-
-
-def _still_have_time(start_time, timeout_seconds):
-    diff = datetime.now(timezone.utc) - start_time
-    return diff.total_seconds() <= timeout_seconds
-
-
-def load_already_processed(working_dir):
-    log_path = Path(working_dir) / PROCESSED_LOG_NAME
-    if not log_path.exists():
-        return set()
-    return {line.strip() for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()}
-
-
-def _available_files(ctx: RunContext):
-    """The run's Step 3 outputs, by their witness files: harvest_plan's scan, which its planner shares."""
-    return harvest_plan.step3_outputs(ctx.working_dir, ctx.calib_config)
-
-
-def check_files_for_processing(ctx: RunContext):
-    """Mirrors CheckFilesForProcessing's "reprocess everything" quirk: whether
-    there's something new (`waiting`) is judged against the incremental
-    delta, but the batch that actually gets (re-)harvested is always the full
-    available set, and `enough files` is judged against that full set too."""
-    already_processed = {Path(p) for p in load_already_processed(ctx.working_dir)}
-    available = _available_files(ctx)
-    new_files = available - already_processed
-    waiting = len(new_files) > 0
-
-    files_to_process = available
-    enough_files = len(files_to_process) >= MINIMUM_FILES_PER_BATCH
-
-    if waiting and files_to_process and enough_files:
-        return CycleDecision(action="batch", files_to_process=files_to_process)
-
-    if _run_is_not_complete(ctx.working_dir) and _still_have_time(ctx.start_time, ctx.timeout_seconds):
-        return CycleDecision(action="wait", files_to_process=files_to_process)
-
-    return CycleDecision(action="final", files_to_process=files_to_process)
 
 
 def harvest_job_dir(ctx: RunContext, files_to_process):
@@ -309,16 +252,3 @@ def upload_harvested(ctx: RunContext, job_dir):
         upload_command=ctx.ngt_params.get("UPLOAD_COMMAND", DEFAULT_UPLOAD_COMMAND),
     )
     return upload_conditions(job_spec)
-
-
-def finalize_cycle(ctx: RunContext, job_spec: Optional[JobSpec], decision: CycleDecision):
-    """Overwrite (not append -- see module docstring) the processed-log with
-    the full set harvested this cycle."""
-    if job_spec is not None:
-        log_path = Path(ctx.working_dir) / PROCESSED_LOG_NAME
-        log_path.write_text(
-            "\n".join(str(p) for p in sorted(job_spec.input_files, key=str)) + "\n",
-            encoding="utf-8",
-        )
-
-    return decision.action == "final"

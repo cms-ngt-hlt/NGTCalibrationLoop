@@ -1,8 +1,8 @@
 """One file through steps 2, 3 and 4 as the DAGs run them (ngt_calibration_loop.run_step), with every job script run for
 real, in the scenario player's scratch environment (sim_env.sh's sim_setup) and against its dummy conditions DB.
 
-- By default, on its fake toolchain: a placeholder for LS 51-54, in seconds, through the per-file Step 4, and through
-  the batch the harvest planner plans for it (harvest_plan.plan_calibration, run_step.harvest_batch and upload_batch).
+- By default, on its fake toolchain: a placeholder for LS 51-54, in seconds, its Step 4 the batch the harvest planner
+  plans for it (harvest_plan.plan_calibration, run_step.harvest_batch and upload_batch).
 - With `pytest -m cmssw`, on a real file with real CMSSW: the real-cmssw scenario's run, lumisections and
   calibration_config, on the file NGT_TEST_INPUT names. Run it in a shell where cmsset_default.sh was sourced and a
   release cmsenv'd, whose Python has pytest and PyYAML, and which reaches Frontier: lxplus, a GitLab runner with CVMFS,
@@ -68,10 +68,16 @@ def _seed(home, run, ls, source=None):
 
 
 def _through_every_step(run, file_path):
-    for step in ("step2_express", "step3_alca", "step4_harvest", "step4_upload"):
-        result = run_step.STEPS[step](CALIBRATION, run, file_path)
-        assert result, f"{step} recorded nothing"
-    return result["payload"]
+    """Steps 2 and 3 for the file, then Step 4 as the harvest DAG runs it: the one batch the planner plans, harvested
+    and uploaded. Returns the harvest's result.json, and the upload's uploaded.json."""
+    for step in ("step2_express", "step3_alca"):
+        assert run_step.STEPS[step](CALIBRATION, run, file_path), f"{step} recorded nothing"
+    run_step.mark_file_done(CALIBRATION, run, file_path, "ok")
+
+    ((planned_run, job_dir),) = harvest_plan.plan_calibration(CALIBRATION)
+    harvested = run_step.harvest_batch(CALIBRATION, planned_run, job_dir)
+    uploaded = run_step.upload_batch(CALIBRATION, planned_run, job_dir)
+    return harvested, uploaded
 
 
 @pytest.fixture
@@ -87,26 +93,13 @@ def fake_toolchain(tmp_path, monkeypatch):
 def test_one_file_through_every_step_on_the_fake_toolchain(fake_toolchain):
     file_path = _seed(fake_toolchain, 398601, "51-54")
 
-    payload = _through_every_step(398601, file_path)
+    harvested, uploaded = _through_every_step(398601, file_path)
 
     (row,) = fake_conddb.read_ledger()
     assert (row["calibration"], row["run"], row["lumisections"]) == (CALIBRATION, 398601, [51, 52, 53, 54])
-    assert lineage.read(payload)["lumisections"] == row["lumisections"], "the library's lineage agrees with the fakes"
-
-
-def test_one_file_through_a_planned_harvest_and_its_upload_on_the_fake_toolchain(fake_toolchain):
-    file_path = _seed(fake_toolchain, 398601, "51-54")
-    for step in ("step2_express", "step3_alca"):
-        run_step.STEPS[step](CALIBRATION, 398601, file_path)
-
-    ((run, job_dir),) = harvest_plan.plan_calibration(CALIBRATION)
-    harvested = run_step.harvest_batch(CALIBRATION, run, job_dir)
-    uploaded = run_step.upload_batch(CALIBRATION, run, job_dir)
-
-    (row,) = fake_conddb.read_ledger()
-    assert (row["calibration"], row["run"], row["lumisections"]) == (CALIBRATION, 398601, [51, 52, 53, 54])
-    assert Path(row["job_dir"]).resolve() == Path(job_dir).resolve(), "uploaded from the batch's job directory"
-    assert harvested["lumisections"] == row["lumisections"]
+    payload_lumisections = lineage.read(harvested["payload"])["lumisections"]
+    assert payload_lumisections == row["lumisections"], "the library's lineage agrees with the fakes"
+    assert Path(row["job_dir"]).resolve() == Path(harvested["payload"]).parent.resolve(), "from the batch's job dir"
     assert (uploaded["since"], uploaded["sha256"]) == (398601, harvested["sha256"])
 
 
@@ -131,7 +124,8 @@ def test_a_real_file_through_every_step_with_real_cmssw(tmp_path, monkeypatch):
     seed.apply_calibration_config(scenario.get("calibration_config") or {})
     file_path = _seed(home, spec["run"], str(entry["ls"]), source)
 
-    payload = _through_every_step(spec["run"], file_path)
+    harvested, _ = _through_every_step(spec["run"], file_path)
+    payload = harvested["payload"]
 
     (row,) = fake_conddb.read_ledger()
     first, last = (int(ls) for ls in str(entry["ls"]).split("-"))
