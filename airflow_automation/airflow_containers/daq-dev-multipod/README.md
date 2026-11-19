@@ -126,7 +126,7 @@ login and host, e.g. `https://ngt-sakura-airflow-demo2.daq-dev.cms.cern.ch`.
 ## 6. Real files, real CMSSW
 
 [`values-cmssw.yaml`](values-cmssw.yaml), added after [`values-step-pods.yaml`](../multipod-helm/values-step-pods.yaml),
-runs steps 2, 3 and 4's harvest in CMSSW pods ([steps in pods of their own](../README.md#steps-in-pods-of-their-own)):
+runs steps 2 and 3 and Step 4's harvests in CMSSW pods ([steps in pods of their own](../README.md#steps-in-pods-of-their-own)):
 
 - **CMSSW from the nodes:** the image is `cmssw/el8`, through Harbor's cache of Docker Hub, and has no release. The release
   is the nodes' `/opt/offline-el8`, a `hostPath` mounted at `/opt/offline`, where it was installed. Only three nodes were
@@ -211,16 +211,20 @@ for f in ../example-data/by-lumi/*.root; do
 done
 ```
 
-Play them as above, with a reset between plays (step 5): they're all run 403634. Each file gets its own steps, as many
-at once as the scheduler runs tasks, and one harvest at a time over what step 3 has made so far.
+Play them as above, with a reset between plays (step 5): they're all run 403634. Each file gets its own steps 2 and 3,
+as many at once as the scheduler runs tasks, the calibration's harvest DAG harvests what step 3 has made so far, and its
+upload DAG uploads each payload as soon as its harvest is done.
 - **The 14 files:** the run's calibration events reach different crystals in different lumisections, and no EB crystal
   in the first four. So the first harvests write no payload. On 2026-11-15 the first came from 10 files, LS 1257 and
-  1258 among them. Once the run has ended, each harvest still to come is the run's final one again, over all 14, and
-  uploads it once more. Expect `PASSED` about 23 minutes after the run starts, after 11 uploads.
+  1258 among them. A payload is uploaded only if it holds more than the last one uploaded, and once the run has ended
+  there's a last harvest only if it would add anything. (With the per-file Step 4 of 2026-11-15, each harvest after the
+  run's end was its final one again, over all 14, uploaded once more: `PASSED` 23 minutes after the run started, after
+  11 uploads.)
 - **The short one** sets the harvester's threshold to -1, for a payload whatever the statistics: expect `PASSED` about 9
   minutes after the run starts, the payload uploaded once per later harvest.
-- **A harvest without a payload** exits 99, and its task is skipped. Its pod stays, `Error`, as KubernetesPodOperator
-  deletes only the pods that succeed: `kubectl -n $NS delete pod -l app=ngt-airflow-step` once the play is over.
+- **A harvest without a payload** is an outcome, not a failure: it records `"payload": null` in its job directory's
+  `result.json` and exits 0, so its pod is deleted like any other that succeeded. Pods that failed stay, `Error`, to
+  look at: `kubectl -n $NS delete pod -l app=ngt-airflow-step` once the play is over.
 
 **The step pods' policies:** while each exists, Kyverno fails three policies on it. `disallow-host-path` and
 `limit-hostpath-vols` are for the release's `hostPath`, and `prevent-bare-pods` is because KubernetesPodOperator starts

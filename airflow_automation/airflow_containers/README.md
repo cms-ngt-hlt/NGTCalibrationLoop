@@ -348,8 +348,8 @@ sharedVolumes:
 ### Steps in pods of their own
 
 By default the scheduler runs each file's steps itself (LocalExecutor). With `values-step-pods.yaml` added last, steps
-2, 3 and 4's harvest each run in a pod of their own instead, which Airflow starts with KubernetesPodOperator and deletes
-once it has succeeded:
+2 and 3 and each of Step 4's harvests run in a pod of their own instead, which Airflow starts with KubernetesPodOperator
+and deletes once it has succeeded:
 
 ```bash
 helm upgrade ngt airflow_automation/airflow_containers/multipod-helm -f my-cluster.yaml \

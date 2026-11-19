@@ -21,8 +21,16 @@ SEED="$REPO_DIR/scenario-player/seed.py"
 VIEWS="$REPO_DIR/airflow_automation/airflow_demo/watch_views.py"
 PID_FILE="$AIRFLOW_HOME/airflow_demo.pid"
 LOG="$NGT_DEV_HOME/logs/airflow.log"
-# The primer last, so that the file watchers are live before a run is discovered.
-WATCH_DAGS=(ngt_watch_process_sistripbad ngt_watch_process_ecalpedestals ngt_watch_process_beamspot ngt_watch_run_primer)
+# The primer last, so that the file and run-end watchers are live before a run is discovered.
+WATCH_DAGS=(
+  ngt_watch_process_sistripbad ngt_watch_process_ecalpedestals ngt_watch_process_beamspot
+  ngt_watch_harvest_sistripbad ngt_watch_harvest_ecalpedestals ngt_watch_harvest_beamspot
+  ngt_watch_upload_sistripbad ngt_watch_upload_ecalpedestals ngt_watch_upload_beamspot
+  ngt_watch_run_primer
+)
+# The AssetWatchers their schedules start in the triggerer: the run watcher, and each calibration's file watcher (its
+# process DAG's) and run-end watcher (its harvest DAG's).
+WATCHERS=(ngt_run_watch ngt_{sistripbad,ecalpedestals,beamspot}_file_watch ngt_{sistripbad,ecalpedestals,beamspot}_run_end_watch)
 
 usage() {
   cat <<USAGE
@@ -35,14 +43,14 @@ Airflow (this checkout's own instance, UI on :$NGT_AIRFLOW_PORT):
   status            Whether it's running, and the health of each component
   ui                Print the UI's URL
   logs [component]  Follow its log, or only the lines of scheduler, dag-processor, api-server or triggerer
-  unpause-watch     Unpause the 4 watch DAGs, which starts the AssetWatchers
+  unpause-watch     Unpause the ${#WATCH_DAGS[@]} watch DAGs, which starts their ${#WATCHERS[@]} AssetWatchers
   pause-watch       Pause them again
 
 Resets:
   reset-scenario    Wipe \$NGT_DEV_HOME and the watchers' watermarks, leaving DAG history alone.
                     Stops and restarts Airflow around it, if running
   reset-airflow     Wipe the whole metadata DB. Stops and restarts Airflow around it, if running
-  reset-watch       Clear the 4 DAGs' history and Assets, which also pauses them again
+  reset-watch       Clear the ${#WATCH_DAGS[@]} DAGs' history and Assets, which also pauses them again
 
 A fake run (calibration: SiStripBad, EcalPedestals or BeamSpot):
   seed-run <calibration> <run> [--ls N ...] [--minutes-ago M]
@@ -195,7 +203,8 @@ with_airflow_stopped() {
 cmd_reset_watch() {
   # Deleting a DAG deletes its row, so the next parse recreates it paused. The Assets' watermarks
   # (asset_state_store) go with them by ON DELETE CASCADE. Dev-script admin actions, like all the
-  # ORM use here: only task code is forbidden it. Skipped if the ORM shape has drifted.
+  # ORM use here: only task code is forbidden it. Skipped if the ORM shape has drifted. Every Asset
+  # of the design is an ngt:// one.
   local dag
   for dag in "${WATCH_DAGS[@]}"; do
     airflow dags delete -y "$dag"
@@ -203,17 +212,16 @@ cmd_reset_watch() {
   python3 - <<'PY' || echo "  (Asset row cleanup skipped -- use reset-airflow for a full wipe)"
 from airflow.models.asset import AssetActive, AssetEvent, AssetModel
 from airflow.utils.session import create_session
-from sqlalchemy import or_
 
 with create_session() as session:
-    assets = session.query(AssetModel).filter(or_(AssetModel.uri.like("ngt://runs%"), AssetModel.uri.like("ngt://files/%"))).all()
+    assets = session.query(AssetModel).filter(AssetModel.uri.like("ngt://%")).all()
     ids = [a.id for a in assets]
     session.query(AssetEvent).filter(AssetEvent.asset_id.in_(ids)).delete(synchronize_session=False)
     session.query(AssetActive).filter(AssetActive.uri.in_([a.uri for a in assets])).delete(synchronize_session=False)
     session.query(AssetModel).filter(AssetModel.id.in_(ids)).delete(synchronize_session=False)
     print(f"  Removed {len(ids)} Asset row(s).")
 PY
-  echo "Cleared DAG-run history for all 4 ngt_watch_* DAGs."
+  echo "Cleared DAG-run history for all ${#WATCH_DAGS[@]} ngt_watch_* DAGs."
 }
 
 reset_airflow() {
@@ -224,31 +232,31 @@ reset_airflow() {
 }
 
 reset_scenario() {
-  # The watchers' watermarks (seen_runs, emitted_run<N>) live in the metadata DB, where sim_env.sh
-  # can't reach them: left alone, they'd make a run number reused after this look already handled.
+  # The watchers' watermarks (seen_runs, emitted_run<N>, announced_runs) live in the metadata DB,
+  # where sim_env.sh can't reach them: left alone, they'd make a run number reused after this look
+  # already handled. Every Asset of the design is an ngt:// one.
   sim_reset
   sim_setup
   python3 - <<'PY' || echo "  (AssetStateStore cleanup skipped -- use reset-watch for a full wipe)"
 from airflow.models.asset import AssetModel
 from airflow.models.asset_state_store import AssetStateStoreModel
 from airflow.utils.session import create_session
-from sqlalchemy import or_
 
 with create_session() as session:
-    assets = session.query(AssetModel).filter(or_(AssetModel.uri.like("ngt://runs%"), AssetModel.uri.like("ngt://files/%")))
+    assets = session.query(AssetModel).filter(AssetModel.uri.like("ngt://%"))
     ids = [a.id for a in assets]
     removed = session.query(AssetStateStoreModel).filter(AssetStateStoreModel.asset_id.in_(ids)).delete(synchronize_session=False)
-    print(f"  Removed {removed} AssetStateStore row(s) (seen_runs / emitted_run<N> watermarks).")
+    print(f"  Removed {removed} AssetStateStore row(s) (seen_runs / emitted_run<N> / announced_runs watermarks).")
 PY
   echo "Reset and re-set-up $NGT_DEV_HOME."
 }
 
 _wait_for_watch_design() {
-  # Blocks until the 4 DAGs are parsed ($1 = dags: unpausing a DAG the dag-processor hasn't seen yet
-  # fails) or until they're also unpaused, a scheduler is alive and the newest live triggerer is
-  # running all 4 watchers ($1 = live: a run seeded before then could end before the run watcher sees
-  # it). The pause state from the DB, since `airflow dags unpause`'s output isn't reliable evidence.
-  WATCH_DAGS="${WATCH_DAGS[*]}" WAIT_FOR="$1" python3 - <<'PY'
+  # Blocks until the watch DAGs are parsed ($1 = dags: unpausing a DAG the dag-processor hasn't seen
+  # yet fails) or until they're also unpaused, a scheduler is alive and the newest live triggerer is
+  # running all their watchers ($1 = live: a run seeded before then could end before the run watcher
+  # sees it). The pause state from the DB, since `airflow dags unpause`'s output isn't reliable evidence.
+  WATCH_DAGS="${WATCH_DAGS[*]}" WATCHER_COUNT="${#WATCHERS[@]}" WAIT_FOR="$1" python3 - <<'PY'
 import os
 import sys
 import time
@@ -260,7 +268,12 @@ from airflow.models.trigger import Trigger
 from airflow.utils.session import create_session
 
 dag_ids = set(os.environ["WATCH_DAGS"].split())
-watchers = ("airflow_dags.triggers.RunWatcherTrigger", "airflow_dags.triggers.LumisectionFileWatcherTrigger")
+watcher_count = int(os.environ["WATCHER_COUNT"])
+watchers = (
+    "airflow_dags.triggers.RunWatcherTrigger",
+    "airflow_dags.triggers.LumisectionFileWatcherTrigger",
+    "airflow_dags.triggers.RunEndWatcherTrigger",
+)
 want_live = os.environ["WAIT_FOR"] == "live"
 deadline = time.monotonic() + 180
 
@@ -279,7 +292,7 @@ while True:
             running = triggerer and session.query(Trigger).filter(
                 Trigger.classpath.in_(watchers), Trigger.triggerer_id == triggerer.id
             ).count()
-            ready = not any(paused.values()) and live_job(session, "SchedulerJob") and running >= len(dag_ids)
+            ready = not any(paused.values()) and live_job(session, "SchedulerJob") and running >= watcher_count
     if ready:
         sys.exit(0)
     if time.monotonic() > deadline:
@@ -366,7 +379,7 @@ cmd_play() {
   echo "Waiting for the dag-processor to parse ngt_dags_watch.py..."
   _wait_for_watch_design dags
   cmd_pause_unpause_watch unpause > /dev/null
-  echo "Waiting for the triggerer to run the 4 watchers..."
+  echo "Waiting for the triggerer to run the ${#WATCHERS[@]} watchers..."
   _wait_for_watch_design live
   echo
   [ "$fresh" = 1 ] || _warn_if_not_fresh "$scenario"

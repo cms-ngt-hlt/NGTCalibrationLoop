@@ -357,10 +357,10 @@ The same mocks as above apply, except that job launches are intercepted one leve
   `fault_injection_demo.yaml` through `live_demo.sh` against the real FSM loops and check what they
   left behind, the payloads that reached the conditions DB included.
 - `tests/airflow-ngt/test_dags_watch.py` -- DagBag import-error/structure checks for the
-  AssetWatcher design, the two watcher triggers' async `run()` driven to completion against a
+  AssetWatcher design, the three watcher triggers' async `run()` driven to completion against a
   fake `AssetStateStore` (plain `asyncio.run()` calls -- no `pytest-asyncio` needed), and direct
-  unit tests of each task's `python_callable`, including a chain smoke test that drives one file
-  through all four of them. No live Airflow scheduler/DB/API server needed. Guarded by
+  unit tests of each task's `python_callable`, including a chain test that drives two files
+  through the process DAG's tasks and the harvest and upload DAGs'. No live Airflow scheduler/DB/API server needed. Guarded by
   `pytest.importorskip("airflow")`, so it's automatically skipped wherever `apache-airflow` isn't
   installed (e.g. a plain Windows `.venv`) and the rest of the suite still runs. Where Airflow
   *is* installed, run `source airflow_automation/airflow_demo/airflow_env.sh` first so
@@ -634,13 +634,14 @@ ALCAHARVEST.
 
 **Design**: every CMSSW job is launched **synchronously** from an Airflow task, with retries and
 a timeout (this is the actual fix -- an Airflow task can safely block on a job the way the old
-Popen-based loop couldn't), and Step 4's condDB upload is a separate `step4_upload` task with
+Popen-based loop couldn't), and Step 4's condDB upload is a separate `upload` task with
 its own retry policy. The DAG structure built on this -- an event-driven `AssetWatcher`
-design, see "Airflow DAG design" below -- runs one input
-file through Step 2 -> Step 3 -> Step 4 as a straight
-`step2_express >> step3_alca >> step4_harvest >> step4_upload` chain. Lumisection/file arrival is
-only a *trigger signal* for processing; Step 4 re-harvests *all* accumulated ALCARECO files
-together every time, so more statistics improve the payload.
+design, see "Airflow DAG design" below -- runs each input file through Step 2 -> Step 3 as a
+`step2_express >> step3_alca >> announce` chain, and Step 4 in a harvest DAG and an upload DAG per
+calibration, which plan from what's on disk which windows of lumisections to harvest and which
+payloads to upload (`ngt_calibration_loop/harvest_plan.py`, as the calibration's
+`step_4_config.harvest` and `step_4_config.upload` say). Its defaults keep the original loops' intent: the whole run so far, harvested again as
+more statistics arrive, never the same files twice.
 
 Two behavior changes from the original FSM were needed because Airflow DAG runs, unlike the
 old long-lived process, don't keep in-memory state across cycles:
@@ -811,8 +812,10 @@ real pipeline.
   the DAGs import.
 - `airflow_automation/airflow_dags/ngt_dags_watch.py` -- the AssetWatcher-driven DAG design:
   **all assets static, driven by `AssetWatcher`s, zero cron DAGs**. One `Asset("ngt://runs")`
-  watched for new runs, three static `Asset("ngt://files/<cal>")` watched for that run's new
-  files (one event per file); watermarks in each Asset's `AssetStateStore`. Its triggers live in
+  watched for new runs, and per calibration an `Asset("ngt://files/<cal>")` watched for that run's
+  new files (one event per file) and an `Asset("ngt://run-ends/<cal>")` for its end, which with the
+  process DAG's announcements wakes the calibration's harvest DAG; watermarks in each Asset's
+  `AssetStateStore`. Its triggers live in
   `airflow_automation/airflow_dags/triggers.py`, and its per-step task callables in
   `airflow_automation/airflow_dags/_process_tasks.py` -- kept DAG-free so they stay
   independently unit-testable. Each calls one step of the library's
@@ -848,7 +851,11 @@ real pipeline.
 $DATA_BASE_PATH/{calibration}/
 └── run{run_number}/
     ├── runStart.log            # Step 2: ISO timestamp
-    ├── runEnd.log              # Step 2: signals completion
+    ├── runEnd.log              # Step 2: signals completion; JSON, saying why the run ended
+    ├── _ngt_handed_out.jsonl   # the file watcher: each input file handed out, with its LS
+    ├── .ngt-results/           # each step's result per input file, and done-<key>.json once its pass is over
+    ├── harvest_state.json      # the harvest planner: its anchor, rolling end, windows given up, run end
+    ├── harvest_closed.json     # once the run is closed: nothing left to harvest or upload
     │
     ├── cmsDriver_run*_LS*_<hash>.sh  # Step 2: job script (self-deletes on success)
     ├── run*_LS*_step2.py       # Step 2: CMSSW Python configs
@@ -869,6 +876,10 @@ $DATA_BASE_PATH/{calibration}/
     │   └── *_job.txt                   # witness file
     │
     └── harvestJob_run*_LS*_<hash>/     # Step 4: one harvest job per distinct input-file set
+        ├── batch.json                  # what the planner planned: window, files, threshold
+        ├── started.json                # how many harvests of it started
+        ├── result.json                 # what the harvest made: the payload, or none
+        ├── uploaded.json               # its upload; upload_failures.json counts the failed ones
         ├── HARVESTING.sh               # cmsRun ALCAHARVEST only
         ├── UPLOAD.sh                   # uploadConditions.py -- separate, independently retried
         ├── run*_step4.py
@@ -896,7 +907,7 @@ Windows).
 ```bash
 ./airflow_automation/airflow_demo/airflow_demo.sh setup                                # create ./demo-env scratch env
 ./airflow_automation/airflow_demo/airflow_demo.sh start                                 # scheduler + dag-processor + API server + triggerer (port: `ui` prints it)
-./airflow_automation/airflow_demo/airflow_demo.sh unpause-watch                          # unpause the 4 DAGs (starts the watchers)
+./airflow_automation/airflow_demo/airflow_demo.sh unpause-watch                          # unpause the 10 DAGs (starts the watchers)
 ./airflow_automation/airflow_demo/airflow_demo.sh seed-run EcalPedestals 398600 --ls 51 52  # latch a fake live run
 ./airflow_automation/airflow_demo/airflow_demo.sh ui                                    # print the UI URL
 ./airflow_automation/airflow_demo/airflow_demo.sh add-ls EcalPedestals 398600 53         # simulate a new lumisection arriving
@@ -981,7 +992,7 @@ Two independent layers of state can go stale, and clearing one doesn't clear the
   `$NGT_DEV_HOME`) -- resetting only the simulator leaves stale DagRuns in Airflow's UI
   referencing run numbers no longer on disk, so `airflow_automation/airflow_demo/airflow_demo.sh` has its own commands:
   ```bash
-  ./airflow_automation/airflow_demo/airflow_demo.sh reset-watch      # clear ngt_dags_watch.py's 4 DAGs + its static Assets
+  ./airflow_automation/airflow_demo/airflow_demo.sh reset-watch      # clear ngt_dags_watch.py's 10 DAGs + its static Assets
   ./airflow_automation/airflow_demo/airflow_demo.sh reset-airflow    # full reset: all DAG-run history, variables, connections --
                                           # everything. Stops/restarts the 4 processes
                                           # around it automatically if they were running (each
@@ -1029,8 +1040,9 @@ exercised end to end against the scripted scenarios in `scenario-player/scenario
 -- DAG-by-DAG, sequence diagrams, batching semantics, an introduction to the Airflow 3 Asset
 machinery it is built on, and why per-run assets are not an option.
 
-**`airflow_automation/airflow_dags/ngt_dags_watch.py`**: 4 DAGs, **zero cron** -- every asset
-static, driven by `AssetWatcher`s.
+**`airflow_automation/airflow_dags/ngt_dags_watch.py`**: 10 DAGs, **zero cron** -- every asset
+static, driven by `AssetWatcher`s or by another DAG's task (the harvest and upload DAGs also wake
+on a timer, to retry what an earlier run left).
 
 - `Asset("ngt://runs")` with a `RunWatcherTrigger` -- an event-driven `BaseEventTrigger` that
   runs continuously in the `triggerer` (while `ngt_watch_run_primer` is unpaused), polls OMS
@@ -1042,19 +1054,29 @@ static, driven by `AssetWatcher`s.
 - `Asset("ngt://files/<cal>")` x3 with a `LumisectionFileWatcherTrigger` -- watches that
   calibration's active run dir and yields **one event per file** (with
   `step2.check_ls_for_processing` as the "is there something yet" check); writes
-  `runEnd.log` on run-end. Dedup watermarks (seen runs / emitted files) live in each Asset's
-  `AssetStateStore`.
+  `runEnd.log` on run-end, saying why. Dedup watermarks (seen runs / emitted files / announced
+  run ends) live in each Asset's `AssetStateStore`.
 - `ngt_watch_process_<cal>` (`schedule=[Asset("ngt://files/<cal>")]`) x3 -- one DAG **per
   calibration**, so each calibration's runs/logs/Grid view are separately browsable and pausable
   in the Airflow UI. Runs the one file from the triggering Asset event through
-  `step2_express >> step3_alca >> step4_harvest >> step4_upload`. Step 2 and Step 3 each act on
-  only that one file; Step 4 is the deliberate exception -- it harvests/uploads from *every*
-  ALCARECO file accumulated for the run so far, every time (`step4.py`'s "reprocess
-  everything" behaviour: more statistics improve the payload). The execution flow is still one
-  DagRun per file; Step 4 just looks at more than its
-  own triggering file's data.
+  `step2_express >> step3_alca >> announce`: Steps 2 and 3 on that one file, then, however they
+  went, `announce` marks its pass over and says so on `Asset("ngt://alcaprompt/<cal>")`.
+- `Asset("ngt://run-ends/<cal>")` x3 with a `RunEndWatcherTrigger` -- one event per run whose
+  `runEnd.log` appeared.
+- `ngt_watch_harvest_<cal>` (`schedule=AssetAny(ngt://alcaprompt/<cal>, ngt://run-ends/<cal>)`,
+  and every 30 minutes) x3, `harvest.max_active_runs` runs at once (1 by default) -- Step 4's harvests for the
+  calibration: `plan_harvests >> harvest >> close_runs`. It plans from what's on disk which
+  windows of lumisections to harvest (`ngt_calibration_loop/harvest_plan.py`, as the
+  calibration's `step_4_config.harvest` says: the whole run so far by default), one plan at a
+  time, and harvests them, several at once, each announcing itself on
+  `Asset("ngt://payloads/<cal>")` as soon as it's done.
+- `ngt_watch_upload_<cal>` (`schedule=Asset(ngt://payloads/<cal>)`, and every 30 minutes) x3, one
+  run at a time -- Step 4's uploads: `plan_uploads >> upload >> close_runs`. It goes through every
+  payload still to upload in ascending order of IOV, uploads those that aren't behind the one
+  before them (fewer LS, or an earlier window end), one at a time, and closes the runs that are
+  over.
 
-This needs Airflow's `triggerer` process running, since it hosts all four watchers
+This needs Airflow's `triggerer` process running, since it hosts all seven watchers
 (`airflow_automation/airflow_demo/airflow_demo.sh start` launches it alongside the scheduler,
 dag-processor and API server). Pausing the `ngt_watch_*` DAGs stops the watchers.
 
@@ -1068,13 +1090,14 @@ the run never ends, `step2.py`'s own give-up timer) expires -- as
 `oms.find_new_run`/`check_ls_for_processing` have it.
 
 Quick start (`play` sets up, starts and unpauses whatever isn't yet -- unpausing the watch DAGs is
-also what starts the 4 AssetWatchers in the triggerer; see "Playing a scenario against Airflow"
+also what starts the 7 AssetWatchers in the triggerer; see "Playing a scenario against Airflow"
 above):
 
 ```bash
 ./airflow_automation/airflow_demo/airflow_demo.sh play scenario-player/scenarios/basic_ecal_pedestals.yaml
 # watch Asset ngt://runs -> ngt_watch_run_primer -> Asset ngt://files/ecalpedestals
-#       -> ngt_watch_process_ecalpedestals   (all 4 assets show in the UI Assets view)
+#       -> ngt_watch_process_ecalpedestals -> Asset ngt://alcaprompt/ecalpedestals
+#       -> ngt_watch_harvest_ecalpedestals   (all 13 assets show in the UI Assets view)
 ./airflow_automation/airflow_demo/airflow_demo.sh pause-watch              # stops the watchers
 ```
 

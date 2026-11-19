@@ -48,7 +48,7 @@ Running Airflow (project $COMPOSE_PROJECT_NAME -- UI on 127.0.0.1:$NGT_COMPOSE_P
 Resetting state (see airflow_demo.sh's usage):
   reset-scenario              Wipe the scratch data + the watchers' watermarks, restarting the services around it
   reset-airflow               Wipe the metadata DB, restarting the services around it
-  reset-watch                 Clear the 4 DAGs' history and Assets, which also pauses them again
+  reset-watch                 Clear the watch DAGs' history and Assets, which also pauses them again
 
 Everything else is passed to airflow_demo.sh inside a one-shot container -- run that with no
 arguments for the details: unpause-watch, pause-watch, seed-run, add-ls, end-run, list-runs,
