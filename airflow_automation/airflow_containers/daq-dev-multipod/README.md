@@ -171,7 +171,7 @@ placeholder files, so the player refuses them.
 ```bash
 export NS=ngt-sakura-airflow-cmssw
 kubectl create namespace $NS
-# Step 1's Secret, in this namespace. values.yaml's image is 3.3.1-8, with everything below. Then:
+# Step 1's Secret, in this namespace. values.yaml's image is 3.4.0-1, with everything below. Then:
 helm install ngt airflow_automation/airflow_containers/multipod-helm -n $NS \
   -f airflow_automation/airflow_containers/daq-dev-multipod/values.yaml \
   -f airflow_automation/airflow_containers/multipod-helm/values-step-pods.yaml \
@@ -257,7 +257,7 @@ need an exception for the scheduler from the sysadmins.
 | The upload refuses an empty payload | The harvester saw too few channels: the whole run fills 16.5% of EB's, its first 4 lumisections none | The scenarios lower `threshChannelsAnalyzed`: 0.1 for the whole run, -1 for a part of it |
 | A step task fails at once: `admission webhook ... denied the request: resource exceeds GlobalResourceQuota` | The tenant's CPU requests or memory limits, all its namespaces' together, are taken. It still counts the pods that just finished | It's retried after 2 minutes. If it keeps happening: smaller step pods in `values-cmssw.yaml`, or less in the tenant's other namespaces (`kubectl describe resourcequota` sums them) |
 | Step tasks stay `running` after their pods finished, and the scheduler restarted, `OOMKilled` | Too little memory: each step task follows its pod from in there | `values-step-pods.yaml` gives it 3Gi. The dead tasks fail after 5 minutes, and their retries find the work done and skip the file's later steps: reset and play again |
-| A file of the run never gets a DAG run | The process DAG was at `max_active_runs`: Airflow then drops the events that come meanwhile | The images since 3.3.1-8 set it to 1000 |
+| A file of the run never gets a DAG run | The process DAG was at `max_active_runs`: Airflow then drops the events that come meanwhile | The images since 3.3.1-8 set it to 1000; from 3.4.0-1, Airflow queues the events instead, a run each |
 | `upload_input.sh`: `command terminated with exit code 137` | A `helm upgrade` replaced the tools pod under the upload | Run it again: it resumes |
 | `play` exits 2: `can't play here: it needs cmssw fake, and this deployment's is real` | A scenario for the fakes: real `cmsRun` would fail on its placeholder files | Play it in an instance without `values-cmssw.yaml` |
 
