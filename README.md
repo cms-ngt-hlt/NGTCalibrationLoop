@@ -1,7 +1,7 @@
 # The NGT Demonstrator Calibration Leg
 
 ## Overview
-This directory implements the calibration leg workflow of our NGT demonstrator. It is designed to run the calibration loop on either of our calibration nodes (`ngtcalfu-c2b05-43-01.cms` and `ngtcalfu-c2b05-44-01.cms`) for the NGT demonstrator, through monitoring ongoing collisions at CMS and rederiving calibrations (for now only EcalPedestals and SiStrip Bad Components) up to the upload to the conditions database of CMS. Each calibration loop is implemented as a finite state machine (FSM) that monitors input data, processes it, and produces the output for the next step:
+This directory implements the calibration leg workflow of our NGT demonstrator. It is designed to run the calibration loop on either of our calibration nodes (`ngtcalfu-c2b05-43-01.cms` and `ngtcalfu-c2b05-44-01.cms`) for the NGT demonstrator, through monitoring ongoing collisions at CMS and rederiving calibrations (EcalPedestals, SiStrip Bad Components and BeamSpot) up to the upload to the conditions database of CMS. Each calibration loop is implemented as a finite state machine (FSM) that monitors input data, processes it, and produces the output for the next step:
 
 - **Step 2**: Monitors OMS for new runs, processes raw files files from EOS, produces (RE)RECO files
 - **Step 3**: Monitors for step 2 output files, merges them, produces ALCARECO root files
@@ -47,7 +47,7 @@ Automatic Database Upload
 ## tmux quick start
 To understand exactly what goes into each step, please refer at the `Setting up and running` section. This section assumes, you just want to relaunch scripts after new developments that you want to run on and no tmux sessions running anymore (`tmux kill-server`). Make sure you are in the correct directory and that `cmsenv` is set. To launch all three tmux sessions at the same time, it just needs the input argument of which calibration one wants to launch, so simply:
 ```
-./tmux_launch.sh -c SiStripBad # or -c Beamspot or -c EcalPedestals
+./tmux_launch.sh -c SiStripBad # or -c BeamSpot or -c EcalPedestals
 ```
 This will launch the tmux sessions and make the respective script run inside of it. 
 
@@ -81,7 +81,7 @@ git clone ssh://git@gitlab.cern.ch:7999/cmsoms/oms-api-client.git
 cp -r oms-api-client/omsapi .
 mkdir -p /tmp/ngt/
 chmod g+ws /tmp/ngt/
-python3 NGTLoopStep2.py -c EcalPedestals  # or SiStripBad
+python3 NGTLoopStep2.py -c EcalPedestals  # or SiStripBad or BeamSpot
 ```
 then quit the tmux session either via keyboard combination or simply closing the terminal. 
 
@@ -93,7 +93,7 @@ source /opt/offline/cmsset_default.sh
 cmsrel CMSSW_16_0_3
 cd CMSSW_16_0_3/src/NGTCalibrationLoop
 cmsenv
-python3 NGTLoopStep3.py -c EcalPedestals  # or SiStripBad
+python3 NGTLoopStep3.py -c EcalPedestals  # or SiStripBad or BeamSpot
 tmux detach
 ```
 For step 4, we simply do:
@@ -103,7 +103,7 @@ tmux new -s CalibrationLoop4 # make sure to start the tmux session from the saku
 source /opt/offline/cmsset_default.sh
 cd CMSSW_16_0_3/src/NGTCalibrationLoop
 cmsenv
-python3 NGTLoopStep4.py -c EcalPedestals # or SiStripBad
+python3 NGTLoopStep4.py -c EcalPedestals # or SiStripBad or BeamSpot
 tmux detach
 ```
 
@@ -113,7 +113,7 @@ tmux list-sessions
 tmux attach -t 0
 ```
 
-All steps may alternatively be used with `-c SiStripBad`, these are the only calibration workflows configured for now. They must all be running at the same time to guranatee timely uploads of conditions to the database.
+All steps may alternatively be used with `-c SiStripBad` or `-c BeamSpot`, these three are the only calibration workflows configured for now. They must all be running at the same time to guranatee timely uploads of conditions to the database.
 To add a calibration to the loops, see [new_workflow_config_guide.md](new_workflow_config_guide.md#8-the-original-fsm-loops).
 
 
