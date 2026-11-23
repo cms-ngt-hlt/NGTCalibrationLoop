@@ -558,6 +558,8 @@ class NGTLoopStep2:
         max_ls = max(ls_numbers, default=None)
         step_args = self.calib_config["step_2_config"]
         output_affix = step_args["output_filename_affix"]
+        n_threads = step_args.get("nThreads", 8)
+        n_streams = step_args.get("nStreams", 8)
 
         tempAffix = "".join(random.choices(string.ascii_letters + string.digits, k=10))
         self.tempScriptName = "cmsDriver_" + tempAffix + ".sh"
@@ -594,7 +596,7 @@ cmsDriver.py expressStep2 --conditions {self.globalTag} \\
             f.write(
                 f"""--scenario {step_args["scenario"]} \\
 --era {step_args["era"]} \\
---nThreads 8 --nStreams 8 -n {step_args.get("max_events", -1)} \\
+--nThreads {n_threads} --nStreams {n_streams} -n {step_args.get("max_events", -1)} \\
 --filein {str_paths} --fileout file:{tempOutputFileName} --no_exec \\
 --python_filename {python_filename}
 

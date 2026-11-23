@@ -322,6 +322,31 @@ def test_express_jobs_run_every_event_unless_the_config_says_how_many(isolated_e
     assert " -n 500 " in (Path(loop.workingDir) / loop.tempScriptName).read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("overrides, expected", [
+    ({"nThreads": 4, "nStreams": 2}, "--nThreads 4 --nStreams 2 "),
+    ({"nThreads": None, "nStreams": None}, "--nThreads 8 --nStreams 8 "),  # left out: 8 each
+])
+def test_express_jobs_take_their_threads_and_streams_from_the_config(isolated_env, fake_eos, overrides, expected):
+    """step_2_config.nThreads and nStreams, as the library's step 2 takes them."""
+    path = isolated_env.calib_yaml_dir / f"{CALIBRATION}.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for key, value in overrides.items():
+        if value is None:
+            data["step_2_config"].pop(key, None)
+        else:
+            data["step_2_config"][key] = value
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    loop = NGTLoopStep2.NGTLoopStep2("Step2Test", CALIBRATION)
+    _latch_live_run(loop, 398600)
+    fake_eos.add_file(f"{loop.pathWhereFilesAppear}/run398600_ls0051.root", run_number=398600, ls_numbers=[51])
+
+    loop.TryProcessLS()
+    loop.ContinueAfterCheckLS()
+    loop.TryPrepareExpressJobs()
+
+    assert expected in (Path(loop.workingDir) / loop.tempScriptName).read_text(encoding="utf-8")
+
+
 def test_max_files_per_job_batches_one_at_a_time(loop, fake_eos):
     """maximumFilesPerJob defaults to 1: with two new LS files available, only the
     lexicographically-first is included in a single express job; the other is left

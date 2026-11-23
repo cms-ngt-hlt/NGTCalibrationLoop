@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 from support import stand_in_cmssw
 
 import NGTLoopStep3
@@ -227,6 +228,34 @@ def test_prepare_and_launch_alcaprompt_job_full_cycle(loop, popen_calls):
     loop.TryPrepareALCAPROMPTJobs()
 
     assert Path(loop.jobDir) == run_dir / "alcaPromptJob001"
+
+
+@pytest.mark.parametrize("step_2_process, driver_key, expected", [
+    ("RERECO", "RERECO", "--triggerResultsProcess RERECO "),  # as the shipped calibration says it
+    ("RERECO", "ANOTHER", "--triggerResultsProcess ANOTHER "),
+    ("ANOTHER", None, "--triggerResultsProcess ANOTHER "),  # left out: the process Step 2's job ran as
+])
+def test_the_alca_job_takes_its_trigger_results_process_from_the_config(isolated_env, step_2_process, driver_key, expected):
+    """step_3_config.cms_driver.triggerResultsProcess, by default step_2_config.process, as the library's step 3."""
+    path = isolated_env.calib_yaml_dir / f"{CALIBRATION}.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["step_2_config"]["process"] = step_2_process
+    if driver_key is None:
+        data["step_3_config"]["cms_driver"].pop("triggerResultsProcess", None)
+    else:
+        data["step_3_config"]["cms_driver"]["triggerResultsProcess"] = driver_key
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    loop = NGTLoopStep3.NGTLoopStep3("Step3Test", CALIBRATION)
+    run_dir = _run_dir(loop, 398600)
+    run_dir.mkdir(parents=True)
+    loop.TryLookForRun()
+    _seed_step2_output(run_dir, "run398600_LS0051To0051")
+
+    loop.TryProcessFiles()
+    loop.ContinueAfterCheckFiles()
+    loop.TryPrepareALCAPROMPTJobs()
+
+    assert expected in (Path(loop.jobDir) / "ALCAOUTPUT.sh").read_text(encoding="utf-8")
 
 
 def test_no_launch_when_nothing_to_process(loop, popen_calls):

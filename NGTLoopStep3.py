@@ -268,6 +268,8 @@ class NGTLoopStep3:
         alcaJobFile = alcaJobDir / Path("ALCAOUTPUT.sh")
         conf = self.calib_config["step_3_config"]["cms_driver"]
         python_filename = f"run{self.runNumber}{conf['python_filename_affix']}.py"
+        # The process Step 2's job ran as, unless the calibration says otherwise: where its output's trigger results are.
+        trigger_results_process = conf.get("triggerResultsProcess", self.calib_config["step_2_config"]["process"])
 
         # At this point, we already increase the self.alcaJobNumber
         self.alcaJobNumber += 1
@@ -300,7 +302,7 @@ cd -
 
 cmsDriver.py expressStep3 --conditions {self.globalTag} \\
 -s {conf["step"]} --datatier ALCARECO --eventcontent ALCARECO \\
---triggerResultsProcess RERECO --nThreads 8 --nStreams 8 -n -1 \\
+--triggerResultsProcess {trigger_results_process} --nThreads 8 --nStreams 8 -n -1 \\
 --filein {str_paths} --no_exec --python_filename {python_filename}
 
 {python_config_mods}
