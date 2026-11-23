@@ -24,7 +24,7 @@ step_3_config:
   cms_driver:
     step: "ALCAOUTPUT:SiStripCalZeroBias+SiStripPCLHistos,ALCA:PromptCalibProdSiStrip"
     python_filename_affix: "_sistripBadALCAOUTPUT"
-    triggerResultsProcess: "RECO"
+    triggerResultsProcess: "RERECO"
     step_3_witness_suffix: "sistripBadStep3_job.txt"
     cleanup_command: "" # todo clean up command here
 

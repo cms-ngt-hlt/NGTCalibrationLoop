@@ -12,7 +12,7 @@ step_2_config:
   eventcontent: "ALCARECO"
   process: "RERECO"
   era: "Run3"
-  nThraeds: 8
+  nThreads: 8
   nStreams: 8
   output_filename_affix: "_ecalPedsStep2"
 

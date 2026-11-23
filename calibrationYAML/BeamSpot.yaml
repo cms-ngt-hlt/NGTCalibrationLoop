@@ -25,7 +25,7 @@ step_3_config:
   cms_driver:
     step: "ALCAOUTPUT:TkAlMinBias,ALCA:PromptCalibProdBeamSpotHP"
     python_filename_affix: "_beamSpotALCAOUTPUT"
-    triggerResultsProcess: "RECO"
+    triggerResultsProcess: "RERECO"
     step_3_witness_suffix: "beamSpotStep3_job.txt"
     cleanup_command: "" # todo clean up command here
 
