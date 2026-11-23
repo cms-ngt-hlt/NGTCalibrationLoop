@@ -131,7 +131,7 @@ To add a calibration to the loops, see [new_workflow_config_guide.md](new_workfl
 - **LaunchingExpressJobs** - Submitting jobs to process LS
 - **CleanupState** - Finalizing run processing
 
-This step also maintains separate log files for different types of logs --- a complete collection of all can be found in `/tmp/ngt/NGTLoopStep2_ALL.log`, to monitor activity, one can do `tail -f /tmp/ngt/NGTLoopStep2_ALL.log`. This step has to be run on a personal cmsusr account due to access needed to EOS.
+This step also maintains separate log files for different types of logs --- a complete collection of all can be found in `<LOG_BASE_PATH>/<calibration>/NGTLoopStep2_ALL.log` (`/tmp/ngt/<calibration>/` by default), to monitor activity, one can do `tail -f /tmp/ngt/<calibration>/NGTLoopStep2_ALL.log`. This step has to be run on a personal cmsusr account due to access needed to EOS.
 
 ### Step 3 + 4 loop
 
@@ -141,10 +141,7 @@ Step 4 loop takes all available ALCARECO files available at a given time that we
 
 ### Complete Directory Structure
 ```
-/tmp/ngt/
-├── calibrationYAML/
-│   ├── SiStripBad.yaml
-│   └── EcalPedestals.yaml
+<LOG_BASE_PATH>/<calibration>/      # /tmp/ngt/<calibration>/ by default
 ├── NGTLoopStep2_ALL.log        # Step 2: All log levels
 ├── NGTLoopStep2_INFO.log       # Step 2: Info only
 ├── NGTLoopStep2_WARNING.log    # Step 2: Warnings only
@@ -153,7 +150,9 @@ Step 4 loop takes all available ALCARECO files available at a given time that we
 ├── NGTLoopStep3_ALL.log        # Step 3: All log levels
 ├── ...
 ├── NGTLoopStep4_ALL.log        # Step 4: All log levels
-├── ...
+└── ...
+
+<DATA_BASE_PATH>/<calibration>/     # /data/ngt/<calibration>/ by default
 └── run{run_number}/
     ├── runStart.log            # Created by Step 2: ISO timestamp
     ├── runEnd.log              # Created by Step 2: Signals completion
