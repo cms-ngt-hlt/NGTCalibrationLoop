@@ -13,6 +13,9 @@ The same processing logic is also extracted into the stateless `ngt_calibration_
 loops. See "Why Airflow" below for the motivation. The batching/latching *logic* is unchanged
 from the FSMs, only how it's scheduled and retried.
 
+To add a calibration, see [new_workflow_config_guide.md](new_workflow_config_guide.md): the
+calibration YAML, the global parameters, the lists that need its name, and how to check it.
+
 ### Workflow Data Flow
 
 ```
@@ -201,15 +204,9 @@ and each script now guards its argument parsing / main loop behind
 `if __name__ == "__main__":`, so `NGTLoopStep2/3/4.py` can be imported without
 launching anything.
 
-Three more keys, none of them in the production file:
-- `UPLOAD_COMMAND`: the uploader step 4 runs, by default `uploadConditions.py` from `PATH`. The
-  scenario player gives its fake's absolute path: after a real release's `cmsenv`, `PATH` finds the
-  release's own first.
-- `INPUT_URL_PREFIX`: what goes before an input file's path, by default `root://eoscms.cern.ch/`;
-  `file:` for a local one.
-- `CMSSW_AREA`, for the library (`ngt_calibration_loop/`): the directory of the one release area
-  every step's jobs `cmsenv` in, made beforehand. Without it, each step 2 job makes one in its run's
-  directory.
+Three more keys, `UPLOAD_COMMAND`, `INPUT_URL_PREFIX` and `CMSSW_AREA`, none of them in the production
+file, are described with the rest of `ngtParameters.jsn` in
+[new_workflow_config_guide.md](new_workflow_config_guide.md#ngtparametersjsn).
 
 To set up a local environment and run the test suite:
 ```bash
@@ -822,7 +819,8 @@ real pipeline.
   independently unit-testable. Each calls one step of the library's
   `ngt_calibration_loop/run_step.py`, which can also run that step outside Airflow.
   See [`airflow_automation/airflow-designs-docs/watch_asset_scheduling_design.md`](airflow_automation/airflow-designs-docs/watch_asset_scheduling_design.md).
-- `calibrationYAML/` -- per-calibration config (unchanged format from the original FSM setup).
+- `calibrationYAML/` -- per-calibration config, one YAML each; how to write one, and to add a calibration:
+  [new_workflow_config_guide.md](new_workflow_config_guide.md).
 - `tests/` -- see "Running the FSM logic locally / tests" and "Tests of the library and the
   simulator" above.
 - `airflow_automation/` -- everything specific to the Airflow prototype: `airflow_dags/` (the DAG
