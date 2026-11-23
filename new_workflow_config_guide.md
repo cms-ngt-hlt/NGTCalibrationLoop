@@ -3,8 +3,8 @@
 A calibration is a name (`EcalPedestals`, `SiStripBad`, `BeamSpot`) and a YAML file,
 `calibrationYAML/<Name>.yaml`, that says what Steps 2, 3 and 4 run for it and where its payload goes. The Airflow
 design builds its DAGs, Assets and watchers from the list of names, so nothing is written per calibration: a new one is
-a YAML plus a few lists that have to know its name. This guide covers the Airflow design; its architecture is in
-[README.md](README.md#airflow-dag-design).
+a YAML plus a few lists that have to know its name. This guide covers the Airflow design, with the original FSM loops
+in its last section; the Airflow architecture is in [README.md](README.md#airflow-dag-design).
 
 1. [What to know first](#1-what-to-know-first)
 2. [The calibration YAML](#2-the-calibration-yaml)
@@ -13,6 +13,7 @@ a YAML plus a few lists that have to know its name. This guide covers the Airflo
 5. [Check it offline](#5-check-it-offline)
 6. [Check it with real CMSSW](#6-check-it-with-real-cmssw)
 7. [Roll it out](#7-roll-it-out)
+8. [The original FSM loops](#8-the-original-fsm-loops)
 
 ## 1. What to know first
 
@@ -213,3 +214,40 @@ at a conditions database meant for testing, not at `cms_orcon_prod`, which every
 - **On the calibration nodes** (not done yet, README: [Deploying on the calibration nodes](README.md#deploying-on-the-calibration-nodes)):
   the credentials of `COND_AUTH_PATH` and the real `uploadConditions.py` are the other half of a new calibration's
   setup.
+
+## 8. The original FSM loops
+
+`NGTLoopStep2.py`, `NGTLoopStep3.py` and `NGTLoopStep4.py` (three processes per calibration) read the same YAML and
+`ngtParameters.jsn`, so sections 1 to 3 apply, with these differences.
+
+**In the YAML**
+- `step_3_config` has two more required keys, with which Step 3's loop finds Step 2's outputs: `step_2_witness_suffix`,
+  the end of the witness file Step 2 leaves, and `step_2_root_suffix`, the end of the output's name that replaces it.
+  With `output_filename_affix: "_myCalStep2"`: `step_2_witness_suffix: "myCalStep2_job.txt"` and
+  `step_2_root_suffix: "myCalStep2.root"`.
+- `cmssw_base_path` is always required: the loops don't read `CMSSW_AREA`.
+- `harvest` and `upload` are ignored. Step 4's loop harvests everything available each cycle, again as more arrives,
+  and uploads at `since` = the run number, none for a name that contains `BeamSpot`.
+- The give-up timers are fixed at 8 hours: `maxLatchTimeHours` and `timeoutSeconds` are not read.
+- Each loop asks OMS for runs with its own calibration's `filltype` and `l1hltmode`, not the first calibration's.
+
+**In `ngtParameters.jsn`:** `LOG_BASE_PATH` (default `/tmp/ngt`) is read by the loops alone: their logs are
+`<LOG_BASE_PATH>/<Name>/NGTLoopStep<N>_<LEVEL>.log`.
+
+**Give the name to the code**
+
+| Where | What it does with the name |
+| --- | --- |
+| `NGTLoopStep2.py`, `NGTLoopStep3.py`, `NGTLoopStep4.py`: `choices=[...]` of `--calibration` | the loops refuse any other name |
+| `tmux_launch.sh`, `tmux_kill.sh` | the same check of `-c`, and its usage text |
+| [`scenario-player/live_demo.sh`](scenario-player/live_demo.sh): `CALIBRATIONS` | the live demo's commands refuse any other name |
+| [`scenario-player/seed.py`](scenario-player/seed.py): `CALIBRATIONS` | as in section 4: the same list serves both engines |
+
+**Check it and run it**
+- Offline: the scenario of section 5 plays against the loops as well: `./scenario-player/live_demo.sh setup` (after
+  every edit of a YAML), then `./scenario-player/live_demo.sh play scenario-player/scenarios/my_cal.yaml --interactive
+  --monitor` (README, [Running a live demo of the loops](README.md#running-a-live-demo-of-the-loops-no-cern-infra-needed)).
+- On the calibration nodes: `./tmux_launch.sh -c MyCal` starts the three tmux sessions `CalibrationLoop{2,3,4}_MyCal`,
+  `tmux_kill.sh -c MyCal` ends them. Which account each step runs on is README's
+  [Setting up and running](README.md#setting-up-and-running): Step 2 needs EOS, Step 4 the `sakura` account's
+  credentials for the upload.

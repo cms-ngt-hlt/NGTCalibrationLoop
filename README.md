@@ -114,6 +114,7 @@ tmux attach -t 0
 ```
 
 All steps may alternatively be used with `-c SiStripBad`, these are the only calibration workflows configured for now. They must all be running at the same time to guranatee timely uploads of conditions to the database.
+To add a calibration to the loops, see [new_workflow_config_guide.md](new_workflow_config_guide.md#8-the-original-fsm-loops).
 
 
 ## Every loop
