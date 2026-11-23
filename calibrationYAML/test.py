@@ -1,9 +1,21 @@
 #!/usr/bin/env python
+"""Does OMS return runs for a calibration's run selection (its filltype and l1hltmode)?
+
+    python3 calibrationYAML/test.py [calibration]     # EcalPedestals if none is given
+
+Needs the real omsapi (oms-api-client) and a host that reaches cmsoms.cms.
+"""
+import sys
+from pathlib import Path
+
 import yaml
 from omsapi import OMSAPI
 
-# --- Paste your config values here, or load from yaml ---
-with open("EcalPedestals.yaml", "r") as f:  # or whichever
+calibration = sys.argv[1] if len(sys.argv) > 1 else "EcalPedestals"
+yaml_path = Path(__file__).resolve().parent / f"{calibration}.yaml"
+if not yaml_path.exists():
+    sys.exit(f"No {yaml_path}: the calibrations are the YAML files beside this script")
+with open(yaml_path, "r") as f:
     calib_config = yaml.safe_load(f)
 
 step_2_config = calib_config["step_2_config"]
