@@ -98,12 +98,12 @@ step_4_config:                        # R
     min_available_percent: [1, 100]   # default: harvest a window once 1% of its LS have data, again once all have
     run_end_window: true              # default true: once the run is over, one more window, to its last LS with data
     trigger_hook: null                # default null: a "module:function" that can hold a window back
-    max_parallel: 4                   # default 4: harvests at once
-    max_active_runs: 1                # default 1: harvest DAG runs at once
+    max_parallel_harvest_jobs: 4      # default 4: harvests at once
+    max_parallel_harvest_plans: 1     # default 1: harvest DAG runs, each a plan with its harvests, at once
     min_period_seconds: 0             # default 0, no limit: at most one harvest DAG run per period (Airflow 3.4)
   upload:                             # optional, and each key in it: which payloads are uploaded, at which since
-    iov: run                          # default run; first_harvested_ls or last_harvested_ls: an LS since
-    since_offset: 0                   # default 0: under an LS since, that many LS before the LS it's counted from
+    iov: last_harvested_ls            # default: since at the last LS harvested; first_harvested_ls, or run
+    since_offset: 5                   # default 0: the since that many LS before the LS it's counted from
     min_period_seconds: 0             # default 0, no limit: at most one upload DAG run per period (Airflow 3.4)
 ```
 
@@ -153,9 +153,10 @@ LS. A file across the window's edge goes in whole, since a file is never split. 
   deadline: with `min: 10, max: 30`, a hook can hold the harvest back from 10 LS until 30. The shipped hooks are in
   [`harvest_hooks.py`](ngt_calibration_loop/harvest_hooks.py); `only_at_run_end` harvests nothing but the run-end
   window.
-- **`max_parallel`, `max_active_runs`, `min_period_seconds`: how the harvest DAG runs.**
-  - `max_parallel`: harvests at once.
-  - `max_active_runs`: harvest DAG runs at once. Above 1, one plans new windows while another still harvests.
+- **`max_parallel_harvest_jobs`, `max_parallel_harvest_plans`, `min_period_seconds`: how the harvest DAG runs.**
+  - `max_parallel_harvest_jobs`: harvests at once, across the DAG's runs.
+  - `max_parallel_harvest_plans`: harvest DAG runs at once, each a plan with its harvests. Above 1, a run plans new
+    windows while an earlier one still harvests; the planning itself stays one at a time.
   - `min_period_seconds`: a rate limit. It replaces the DAG's 30-minute timer, so a failed harvest is then retried
     only by the next event.
 
@@ -164,9 +165,9 @@ retry what failed.
 
 | `iov` | since | For |
 | --- | --- | --- |
-| `run` | the run number, none for a name with `BeamSpot` | one IOV per run, each better payload replacing the last |
+| `last_harvested_ls`, the default | `run << 32` \| (the last LS the harvest's files hold − `since_offset`) | the whole run so far, each harvest at its own since |
 | `first_harvested_ls` | `run << 32` \| (the window's first LS − `since_offset`) | slices of the run (`last_ls`), one IOV each |
-| `last_harvested_ls` | `run << 32` \| (the last LS the harvest's files hold − `since_offset`) | the whole run so far, each harvest at its own since |
+| `run` | the run number, none for a name with `BeamSpot` | one IOV per run, each better payload replacing the last |
 
 - **The LS of a since is at least 1.** Under `last_harvested_ls`, a file across the window's end counts with its last
   LS.
@@ -178,10 +179,10 @@ retry what failed.
   uploaded. The conditions database may refuse such a since, or move it up past the newer one. One at the same since,
   with more LS, still replaces it.
 
-**What the shipped files use.** BeamSpot keeps the defaults: the whole run each time the newest LS moves on, at the
-run's IOV, as its harvester writes its own IOVs by lumi. EcalPedestals and SiStripBad harvest the whole run every 10
-LS and upload it at the last LS harvested minus 5. That's `harvest_interval: {min: 10, max: 10}` and
-`upload: {iov: last_harvested_ls, since_offset: 5}`.
+**What the shipped files use.** EcalPedestals and SiStripBad harvest the whole run every 10 LS and upload it at the
+last LS harvested minus 5: `harvest_interval: {min: 10, max: 10}` and `upload: {since_offset: 5}`, at the default
+`iov: last_harvested_ls`. BeamSpot keeps the default harvest, the whole run each time the newest LS moves on, but says
+`iov: run`, as its harvester writes its own IOVs by lumi.
 
 *Example:* files of 10 LS from LS 51 on (`scenario-player/scenarios/harvest_ls_iov.yaml`) are uploaded as 51-60 at
 LS 55, 51-70 at 65, 51-80 at 75, 51-90 at 85, and, once the run ends at 97, 51-97 at 92. A run of fewer than 10 LS
@@ -219,8 +220,9 @@ both into `$NGT_DEV_HOME`.
   them all, and `stable_beam` fixed to true. Its run primer then latches every calibration on each run, except a run that
   had already ended with fewer lumisections than that calibration's own `minLsToProcess`. A calibration that needs other
   runs needs a watcher of its own: code. Give a new one the shipped `filltype` and `l1hltmode`, and append it to the list.
-- **`since`.** Under `upload.iov: run` a payload is uploaded at its run number, but at none for a name that contains
-  `BeamSpot` (`harvest_plan.since_for`): a harvester that writes its own IOVs needs a rule there, as a name check.
+- **`since`.** By default every payload is uploaded at an LS since (`upload.iov: last_harvested_ls`). A harvester that
+  writes its own IOVs, as BeamSpot's does, needs `iov: run`, which uploads at the run number, but at none for a name
+  that contains `BeamSpot` (`harvest_plan.since_for`): another such harvester needs a rule there, as a name check.
 
 ## 4. Give the name to the code
 
@@ -283,8 +285,9 @@ at a conditions database meant for testing, not at `cms_orcon_prod`, which every
   `calibrationYAML/` in at build (`airflow_containers/Dockerfile`), so a new or changed YAML is a new image.
 - **What a restart picks up:** a name in `CALIBRATIONS` is new DAGs and new watchers, so the dag-processor parses again
   and the triggerer restarts (`airflow_demo.sh stop`, then `start`). The new DAGs start paused, and a watcher runs only
-  while its DAG is unpaused: unpause the three. The harvest and upload DAGs take `max_active_runs`, `max_parallel` and
-  `min_period_seconds` when they are parsed; every other YAML key is read again by the task that uses it.
+  while its DAG is unpaused: unpause the three. The harvest and upload DAGs take `max_parallel_harvest_jobs`,
+  `max_parallel_harvest_plans` and `min_period_seconds` when they are parsed; every other YAML key is read again by
+  the task that uses it.
 - **When it starts:** the run watcher announces each run once, so a calibration added during a run starts with the next.
 - **On the calibration nodes** (not done yet, README: [Deploying on the calibration nodes](README.md#deploying-on-the-calibration-nodes)):
   the credentials of `COND_AUTH_PATH` and the real `uploadConditions.py` are the other half of a new calibration's
