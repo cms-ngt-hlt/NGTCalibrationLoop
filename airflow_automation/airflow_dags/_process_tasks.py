@@ -138,8 +138,9 @@ def make_plan_harvests_callable(calibration, pods):
     """The python_callable of the harvest DAG's first task: plans and records the calibration's harvests
     (harvest_plan.plan_calibration), each batch named after this DAG run, and returns the mapped harvest's arguments,
     one batch each (batch_kwargs), [] if there's nothing to harvest. A batch that another of the DAG's runs planned,
-    and is still harvesting (harvest.max_active_runs above 1), is left to it: Airflow says which runs are still going,
-    asked through the Task SDK. This run's own, from a try of this task that failed, are this run's to harvest."""
+    and is still harvesting (harvest.max_parallel_harvest_plans above 1), is left to it: Airflow says which runs are
+    still going, asked through the Task SDK. This run's own, from a try of this task that failed, are this run's to
+    harvest."""
 
     def _plan_harvests(**context):
         ti = context["ti"]

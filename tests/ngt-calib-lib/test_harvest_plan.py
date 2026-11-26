@@ -482,8 +482,8 @@ def test_a_batch_planned_again_without_a_harvest_starting_is_never_given_up():
 
 
 def test_a_batch_of_a_pass_still_going_is_in_flight_and_left_alone():
-    """With harvest.max_active_runs above 1, another harvest DAG run may still be harvesting a batch: it's neither
-    planned again nor charged for it until that run is over."""
+    """With harvest.max_parallel_harvest_plans above 1, another harvest DAG run may still be harvesting a batch: it's
+    neither planned again nor charged for it until that run is over."""
     policy = _sized(10, 10, strict=True)
     state = _state(_one_per_ls(range(1, 11)))
     plan = harvest_plan.plan_harvests(state, policy, BY_RUN)
@@ -711,11 +711,12 @@ def test_without_harvest_or_upload_blocks_the_policies_are_the_defaults():
 def test_a_harvest_block_is_read_with_its_hook_imported():
     harvest = {"window_range": {"last_ls": 4}, "harvest_interval": {"min": 4, "max": 4, "grid": True},
                "min_available_percent": [50, 100], "trigger_hook": "ngt_calibration_loop.harvest_hooks:only_at_run_end",
-               "max_parallel": 2, "max_active_runs": 3}
+               "max_parallel_harvest_jobs": 2, "max_parallel_harvest_plans": 3}
     policy = harvest_plan.policy_from_config(_config(harvest=harvest, upload={"iov": "first_harvested_ls"}))
 
     assert policy == _sized(4, 4, strict=True, min_available_percent=(50, 100),
-                            trigger_hook=harvest_hooks.only_at_run_end, max_parallel=2, max_active_runs=3)
+                            trigger_hook=harvest_hooks.only_at_run_end, max_parallel_harvest_jobs=2,
+                            max_parallel_harvest_plans=3)
     assert harvest_plan.policy_from_config(_config(harvest={"window_range": "from_run_start"})) == HarvestPolicy()
     assert harvest_plan.upload_policy_from_config(_config(upload={"iov": "first_harvested_ls"})) == BY_FIRST_LS
 
@@ -762,9 +763,9 @@ def test_a_harvest_interval_takes_the_defaults_for_the_keys_it_leaves_out(harves
         ({"trigger_hook": "ngt_calibration_loop.harvest_hooks:no_such_hook"}, "trigger_hook"),
         ({"trigger_hook": "no_such_module:always"}, "trigger_hook"),
         ({"trigger_hook": "ngt_calibration_loop.harvest_hooks:__doc__"}, "trigger_hook"),
-        ({"max_parallel": 0}, "max_parallel"),
-        ({"max_active_runs": 0}, "max_active_runs"),
-        ({"max_active_runs": True}, "max_active_runs"),
+        ({"max_parallel_harvest_jobs": 0}, "max_parallel_harvest_jobs"),
+        ({"max_parallel_harvest_plans": 0}, "max_parallel_harvest_plans"),
+        ({"max_parallel_harvest_plans": True}, "max_parallel_harvest_plans"),
         ({"min_period_seconds": -1}, "min_period_seconds"),
     ],
 )
@@ -828,9 +829,9 @@ def _as_on_20261115(finished_at):
 
 def _play_20261115(policy, upload_policy):
     """The harvest DAG, one run at a time: it starts once the last one is over, if a Step 3 finished or the run ended
-    since it last planned; it plans and harvests (max_parallel at once, 62 s each), and the upload DAG uploads after
-    them (3 s each). A harvest makes a payload only if it has LS 1257 and 1258, as on the day. Returns the LS each
-    harvest and upload had."""
+    since it last planned; it plans and harvests (max_parallel_harvest_jobs at once, 62 s each), and the upload DAG
+    uploads after them (3 s each). A harvest makes a payload only if it has LS 1257 and 1258, as on the day. Returns
+    the LS each harvest and upload had."""
     raw = {ls: f"/eos/raw/run{RUN}_ls{ls:04d}.root" for ls, _ in TIMELINE_20261115}
     state = _state(handed_out={path: frozenset({ls}) for ls, path in raw.items()})
     events = sorted([finished for _, finished in TIMELINE_20261115] + [RUN_END_WRITTEN_AT])
@@ -846,7 +847,7 @@ def _play_20261115(policy, upload_policy):
         state = dataclasses.replace(state, outputs=_one_per_ls(finished), done=frozenset(raw[ls] for ls in finished),
                                     run_end={} if planned_at >= RUN_END_WRITTEN_AT else None)
         plan = harvest_plan.plan_harvests(state, policy, upload_policy)
-        clock = planned_at + HARVEST_SECONDS * math.ceil(len(plan.batches) / policy.max_parallel)
+        clock = planned_at + HARVEST_SECONDS * math.ceil(len(plan.batches) / policy.max_parallel_harvest_jobs)
         state = _after(state, plan, result=_as_on_20261115(finished_at=f"{clock:07.1f}"))
         harvests += [sorted(batch.lumisections) for batch in plan.batches]
 

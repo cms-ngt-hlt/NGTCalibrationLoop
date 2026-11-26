@@ -61,8 +61,8 @@ step_4_config:
     min_available_percent: [1, 100]  # Each entry harvests a window again, once that % of its LS is available
     run_end_window: true             # Once the run is over, a last window ending at its last LS
     trigger_hook: null               # A "module:function" that can veto a harvest (harvest_hooks.py); null: none
-    max_parallel: 4                  # Harvests at once, across the harvest DAG runs
-    max_active_runs: 1               # Harvest DAG runs at once: above 1, one plans while another harvests
+    max_parallel_harvest_jobs: 4     # Harvests at once, across the harvest DAG runs
+    max_parallel_harvest_plans: 1    # Harvest DAG runs at once: above 1, one plans while another harvests
     min_period_seconds: 0            # Airflow 3.4: at most one harvest DAG run per period; 0: no limit
   upload:
     iov: last_harvested_ls           # run: since = the run (none for BeamSpot); first_harvested_ls, last_harvested_ls:

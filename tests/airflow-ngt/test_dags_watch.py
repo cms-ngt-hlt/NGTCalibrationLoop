@@ -237,7 +237,7 @@ def test_harvest_dags_are_woken_by_a_file_done_or_a_run_ended_and_plan_one_at_a_
         assert [task_id for task_id in order if task_id != "report_failures"] == ["plan_harvests", "harvest", "close_runs"]
         # As many runs at once as the calibration's policy says (the YAMLs ship the default, 1), planning in turn.
         policy = harvest_plan.policy_from_config({})
-        assert (dag.max_active_runs, dag.catchup) == (policy.max_active_runs, False)
+        assert (dag.max_active_runs, dag.catchup) == (policy.max_parallel_harvest_plans, False)
         assert dag.get_task("plan_harvests").max_active_tis_per_dag == 1
 
         # And every RETRY_MINUTES, for a harvest an earlier run left: after a run's end, no event may come.
@@ -251,7 +251,7 @@ def test_harvest_dags_are_woken_by_a_file_done_or_a_run_ended_and_plan_one_at_a_
         # A harvest per batch planned, as many at once across the runs as the calibration's policy says, each one
         # announcing itself to the upload DAG as soon as it's done.
         harvest = dag.get_task("harvest")
-        assert (harvest.max_active_tis_per_dag, harvest.retries) == (policy.max_parallel,
+        assert (harvest.max_active_tis_per_dag, harvest.retries) == (policy.max_parallel_harvest_jobs,
                                                                      pp.LAUNCH_RETRY_KWARGS["retries"])
         assert [outlet.uri for outlet in harvest.outlets] == [f"ngt://payloads/{cal}"]
         assert {task.task_id: task.trigger_rule for task in dag.tasks if task.trigger_rule != "all_success"} == {
@@ -318,9 +318,10 @@ def _patch_harvest_policy(isolated_env, **harvest):
 
 def test_each_dag_says_how_its_runs_take_their_events_the_harvest_dags_as_their_policy_says(isolated_env, monkeypatch):
     """What Airflow 3.4 acts on: a run per event for the primer and the process DAGs; for a harvest DAG one run for all
-    those queued meanwhile, at most one per min_period_seconds. Its harvests at once are max_parallel, its runs at once
-    max_active_runs."""
-    _patch_harvest_policy(isolated_env, max_parallel=2, max_active_runs=3, min_period_seconds=120)
+    those queued meanwhile, at most one per min_period_seconds. Its harvests at once are max_parallel_harvest_jobs, its
+    runs at once max_parallel_harvest_plans."""
+    _patch_harvest_policy(isolated_env, max_parallel_harvest_jobs=2, max_parallel_harvest_plans=3,
+                          min_period_seconds=120)
     stated = []
     schedule = watch._asset_schedule
     monkeypatch.setattr(watch, "_asset_schedule", lambda condition, **how: stated.append(how) or schedule(condition, **how))
@@ -386,7 +387,7 @@ def test_the_dags_parse_with_the_default_policy_where_no_calibration_yaml_can_be
 
     assert DagBag(dag_folder=str(AIRFLOW_DAGS_DIR)).import_errors == {}
     harvest = watch._build_harvest_dag("EcalPedestals").get_task("harvest")
-    assert harvest.max_active_tis_per_dag == harvest_plan.policy_from_config({}).max_parallel
+    assert harvest.max_active_tis_per_dag == harvest_plan.policy_from_config({}).max_parallel_harvest_jobs
     assert "EcalPedestals's harvest policy can't be read" in caplog.text
     assert watch._build_upload_dag("EcalPedestals").max_active_runs == 1
     assert "EcalPedestals's upload policy can't be read" in caplog.text
@@ -812,7 +813,7 @@ def test_steps_run_in_pods_from_the_template_when_the_deployment_gives_one(monke
     assert harvest.operator_class.__name__ == "KubernetesPodOperator"
     assert harvest.partial_kwargs["pod_template_dict"] == template
     assert harvest.partial_kwargs["skip_on_exit_code"] == run_step.EXIT_NOTHING_TO_DO
-    assert harvest.max_active_tis_per_dag == harvest_plan.policy_from_config({}).max_parallel
+    assert harvest.max_active_tis_per_dag == harvest_plan.policy_from_config({}).max_parallel_harvest_jobs
     assert harvest.upstream_task_ids == {"plan_harvests"}
     assert [outlet.uri for outlet in harvest.outlets] == ["ngt://payloads/ecalpedestals"]
     upload = watch._build_upload_dag("EcalPedestals").get_task("upload")
@@ -837,7 +838,8 @@ def test_in_a_pod_a_planned_harvest_is_run_steps_command_line(isolated_env, job_
 
 @pytest.mark.usefixtures("default_harvest_policies")
 def test_plan_harvests_leaves_a_batch_to_the_dag_run_still_harvesting_it(isolated_env, caplog):
-    """harvest.max_active_runs above 1: run b plans while run a, which planned LS 51's batch, may still harvest it."""
+    """harvest.max_parallel_harvest_plans above 1: run b plans while run a, which planned LS 51's batch, may still
+    harvest it."""
     ctx = _seed_run("EcalPedestals", 398601)
     _step3_outputs(ctx.working_dir, 51)
     plan_harvests = pp.make_plan_harvests_callable("EcalPedestals", pods=False)

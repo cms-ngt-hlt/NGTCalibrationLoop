@@ -26,10 +26,10 @@ Airflow 3 Asset machinery it's built on and why per-run assets aren't an option:
   appeared, with what it says.
 
 - ngt_watch_harvest_<cal>, schedule=AssetAny(Asset("ngt://alcaprompt/<cal>"), Asset("ngt://run-ends/<cal>")), and
-  every RETRY_MINUTES besides, x3, as many runs at once as its step_4_config.harvest.max_active_runs says (1 by
-  default): plan_harvests >> harvest >> close_runs. It plans the calibration's harvests from what's on disk (ngt_calibration_loop/harvest_plan.py, as its
+  every RETRY_MINUTES besides, x3, as many runs at once as its step_4_config.harvest.max_parallel_harvest_plans says
+  (1 by default): plan_harvests >> harvest >> close_runs. It plans the calibration's harvests from what's on disk (ngt_calibration_loop/harvest_plan.py, as its
   step_4_config.harvest says: windows of lumisections, thresholds, a hook), one plan at a time, and harvests each
-  window planned, at most max_parallel at once and in pods with a pod template. Each harvest says on
+  window planned, at most max_parallel_harvest_jobs at once and in pods with a pod template. Each harvest says on
   Asset("ngt://payloads/<cal>") that it's done, as soon as it is.
 
 - ngt_watch_upload_<cal>, schedule=Asset("ngt://payloads/<cal>"), and every RETRY_MINUTES besides, x3, one
@@ -275,18 +275,18 @@ def _step_task(calibration, task_id):
     )
 
 
-def _harvest_task(calibration, max_parallel):
+def _harvest_task(calibration, max_parallel_harvest_jobs):
     """The harvest DAG's harvest, to be mapped over the batches plan_harvests planned: run_step's harvest_batch, in the
-    worker or in a step pod, at most max_parallel at once across the DAG's runs. Batches can run side by side: each
-    has a job directory of its own, named after its files. Each one done puts an event on its outlet, the
+    worker or in a step pod, at most max_parallel_harvest_jobs at once across the DAG's runs. Batches can run side by
+    side: each has a job directory of its own, named after its files. Each one done puts an event on its outlet, the
     calibration's ngt://payloads Asset, which wakes the upload DAG then and there."""
     payloads = PAYLOAD_ASSETS[calibration]
     if STEP_POD_TEMPLATE is None:
         return PythonOperator.partial(task_id="harvest", python_callable=pp.make_harvest_callable(calibration, payloads),
-                                      outlets=[payloads], max_active_tis_per_dag=max_parallel,
+                                      outlets=[payloads], max_active_tis_per_dag=max_parallel_harvest_jobs,
                                       **pp.LAUNCH_RETRY_KWARGS)
-    return _pod_operator_class().partial(task_id="harvest", outlets=[payloads], max_active_tis_per_dag=max_parallel,
-                                         **_step_pod_kwargs())
+    return _pod_operator_class().partial(task_id="harvest", outlets=[payloads],
+                                         max_active_tis_per_dag=max_parallel_harvest_jobs, **_step_pod_kwargs())
 
 
 def _harvest_policy(calibration):
@@ -351,9 +351,9 @@ def _build_harvest_dag(calibration):
                                     policy.min_period_seconds),
         start_date=pp.DAG_START_DATE,
         catchup=False,
-        # harvest.max_active_runs, 1 by default: above 1, a run plans and harvests while an earlier one still harvests.
-        # Plans stay one at a time, and a batch an earlier run that's still going planned is left to it.
-        max_active_runs=policy.max_active_runs,
+        # harvest.max_parallel_harvest_plans, 1 by default: above 1, a run plans and harvests while an earlier one still
+        # harvests. Plans stay one at a time, and a batch an earlier run that's still going planned is left to it.
+        max_active_runs=policy.max_parallel_harvest_plans,
         default_args=pp.DEFAULT_ARGS,
         tags=["ngt", "watch", "harvest", calibration],
     ) as dag:
@@ -363,7 +363,7 @@ def _build_harvest_dag(calibration):
             max_active_tis_per_dag=1,  # each plans from what the one before it left
             **pp.BOOKKEEPING_RETRY_KWARGS,
         )
-        harvest = _harvest_task(calibration, policy.max_parallel).expand_kwargs(plan_harvests.output)
+        harvest = _harvest_task(calibration, policy.max_parallel_harvest_jobs).expand_kwargs(plan_harvests.output)
         # A run with nothing to upload, as one without a payload, closes here; one with uploads, in the upload DAG.
         close_runs = PythonOperator(
             task_id="close_runs",

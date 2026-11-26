@@ -56,9 +56,9 @@ once a finished harvest holds its files; held only by a batch still to be harves
 
 Retries. A batch still without its result when the planner plans again has failed, or never started, unless the pass
 that planned it is still going. Its batch.json says which pass that was (planned_by), and the caller says which are
-still going (live): the harvest DAG asks Airflow about its runs, of which harvest.max_active_runs may run at once. A
-batch of a live pass is in flight and left alone. Any other is planned again, the same batch, until MAX_ATTEMPTS
-harvests of it have started (run_step.harvest_batch counts them in started.json), and then marked failed.
+still going (live): the harvest DAG asks Airflow about its runs, of which harvest.max_parallel_harvest_plans may run
+at once. A batch of a live pass is in flight and left alone. Any other is planned again, the same batch, until
+MAX_ATTEMPTS harvests of it have started (run_step.harvest_batch counts them in started.json), and then marked failed.
 
 Uploads (plan_uploads). A run's payloads still to upload are walked in ascending order of IOV, and within an IOV the
 oldest first (window end, then LS). Each is marked for upload unless it's behind its reference: fewer LS, or a window
@@ -179,8 +179,8 @@ class HarvestPolicy:
     min_available_percent: Tuple[int, ...] = (1, 100)
     run_end_window: bool = True
     trigger_hook: Callable[..., bool] = harvest_hooks.always
-    max_parallel: int = 4  # harvests at once, across the calibration's harvest DAG runs
-    max_active_runs: int = 1  # harvest DAG runs at once: above 1, one plans while another still harvests
+    max_parallel_harvest_jobs: int = 4  # harvests at once, across the calibration's harvest DAG runs
+    max_parallel_harvest_plans: int = 1  # harvest DAG runs at once: above 1, one plans while another still harvests
     min_period_seconds: int = 0  # Airflow 3.4: at most one harvest DAG run per period
 
     @property
@@ -208,8 +208,8 @@ def policy_from_config(calib_config):
         min_available_percent=block.percentages("min_available_percent"),
         run_end_window=block.flag("run_end_window"),
         trigger_hook=block.hook("trigger_hook"),
-        max_parallel=block.integer("max_parallel", minimum=1),
-        max_active_runs=block.integer("max_active_runs", minimum=1),
+        max_parallel_harvest_jobs=block.integer("max_parallel_harvest_jobs", minimum=1),
+        max_parallel_harvest_plans=block.integer("max_parallel_harvest_plans", minimum=1),
         min_period_seconds=block.integer("min_period_seconds", minimum=0),
     )
 
