@@ -13,8 +13,8 @@ from pathlib import Path
 import pytest
 
 from ngt_calibration_loop import config, harvest_hooks, harvest_plan, lineage, run_step, step4
-from ngt_calibration_loop.harvest_plan import (HarvestPolicy, HarvestPolicyError, HarvestRecord, RunState, UploadPolicy,
-                                               WindowRange)
+from ngt_calibration_loop.harvest_plan import (HarvestInterval, HarvestPolicy, HarvestPolicyError, HarvestRecord,
+                                               RunState, UploadPolicy, WindowRange)
 
 CALIBRATION = "EcalPedestals"
 RUN = 403634
@@ -36,9 +36,10 @@ def _state(outputs=None, **fields):
 
 
 def _sized(size, interval, strict=False, **fields):
-    """Windows of `size` LS, ending every `interval` LS: on a fixed grid if strict, else rolling."""
-    return HarvestPolicy(window_range=WindowRange(size), trigger_interval=interval, trigger_interval_strict=strict,
-                         **fields)
+    """Windows of `size` LS, ending every `interval` LS: on a fixed grid if strict, else rolling, a backlog in tiles of
+    `interval` LS."""
+    return HarvestPolicy(window_range=WindowRange(size),
+                         harvest_interval=HarvestInterval(min=interval, max=interval, grid=strict), **fields)
 
 
 def _windows(plan):
@@ -98,17 +99,51 @@ def _all_uploaded(state):
 # --- windows ----------------------------------------------------------------------------------------------------------
 
 
-def test_rolling_windows_end_at_the_newest_lumisection():
-    """The request's example: last_ls = trigger_interval = 10, every LS there, and passes once N is 13, 27, 33, 58."""
-    policy = _sized(10, 10)
-    passes = [(13, [(4, 13)]), (27, [(18, 27)]), (33, []), (58, [(28, 37), (38, 47), (49, 58)])]
-
-    state = _state()
-    for newest, expected in passes:
+def _passes(policy, newest_ls):
+    """The windows each pass harvests, every LS there up to each N of newest_ls in turn."""
+    state, harvested = _state(), []
+    for newest in newest_ls:
         state = dataclasses.replace(state, outputs=_one_per_ls(range(1, newest + 1)))
         plan = harvest_plan.plan_harvests(state, policy, BY_RUN)
-        assert _windows(plan) == expected, f"N = {newest}"
+        harvested.append(_windows(plan))
         state = _after(state, plan)
+    return harvested
+
+
+def test_rolling_windows_are_full_tiles_of_max_and_a_rest_below_min_waits():
+    """min = max = 10, windows of 10 LS, passes once N is 13, 27, 33, 58: each pass's windows end every 10 LS past
+    the last one's, as many as fit, and the LS past them wait."""
+    assert _passes(_sized(10, 10), [13, 27, 33, 58]) == [[(1, 10)], [(11, 20)], [(21, 30)], [(31, 40), (41, 50)]]
+
+
+def test_with_no_max_a_rolling_window_ends_at_the_newest_lumisection_once_min_ls_on():
+    policy = HarvestPolicy(window_range=WindowRange(10), harvest_interval=HarvestInterval(min=10))
+    assert _passes(policy, [13, 27, 33, 58]) == [[(4, 13)], [(18, 27)], [], [(49, 58)]]
+
+
+@pytest.mark.parametrize("newest, ends", [(47, [25, 40]), (52, [25, 40, 52])])
+def test_a_rest_of_at_least_min_makes_one_more_window_ending_at_the_newest_lumisection(newest, ends):
+    """min 10, max 15, the last window ending at 10: tiles end at 25 and 40, and 41-47, 7 LS, wait; 41-52 don't."""
+    policy = HarvestPolicy(window_range=WindowRange(10), harvest_interval=HarvestInterval(min=10, max=15))
+    state = _state(_one_per_ls(range(1, newest + 1)), harvest_state={"anchor": 1, "rolling_end": 10})
+    assert [window.end for window in harvest_plan.candidate_windows(state, policy)] == ends
+
+
+@pytest.mark.parametrize("unit, ends", [("ls", [5, 10, 15, 20]), ("processed_ls", [5, 15, 20])])
+def test_the_interval_counts_lumisection_numbers_or_lumisections_with_data(unit, ends):
+    """LS 6-10 have no data: counted in LS numbers, a window ends there all the same; counted in LS with data, not."""
+    policy = HarvestPolicy(harvest_interval=HarvestInterval(unit=unit, min=5, max=5))
+    state = _state(_one_per_ls([*range(1, 6), *range(11, 21)]))
+    assert [window.end for window in harvest_plan.candidate_windows(state, policy)] == ends
+
+
+def test_a_multi_ls_file_moves_the_interval_on_by_all_of_its_lumisections():
+    """One file holding LS 1-7, then one holding 8-15: with min 10 and no max, a window once N is 15, ending there."""
+    policy = HarvestPolicy(harvest_interval=HarvestInterval(min=10))
+    first = _state({_output(1, 7): frozenset(range(1, 8))})
+    assert harvest_plan.plan_harvests(first, policy, BY_RUN).batches == ()
+    both = dataclasses.replace(first, outputs={**first.outputs, _output(8, 15): frozenset(range(8, 16))})
+    assert _windows(harvest_plan.plan_harvests(both, policy, BY_RUN)) == [(1, 15)]
 
 
 @pytest.mark.parametrize("strict", [True, False], ids=["grid", "rolling"])
@@ -169,7 +204,7 @@ def test_a_rolling_tile_below_its_first_threshold_is_skipped_for_good_but_the_la
 
 
 def test_a_vetoed_rolling_window_ends_the_pass_and_comes_again():
-    vetoes = [(11, 20)]
+    vetoes = [(11, 25)]
 
     def veto_once(candidate, state, policy):
         window = (candidate.window.start, candidate.window.end)
@@ -178,13 +213,30 @@ def test_a_vetoed_rolling_window_ends_the_pass_and_comes_again():
             return False
         return True
 
-    policy = _sized(10, 10, trigger_hook=veto_once)
-    state = _state(_one_per_ls(range(1, 31)))
+    policy = HarvestPolicy(window_range=WindowRange(15), harvest_interval=HarvestInterval(min=10, max=20),
+                           trigger_hook=veto_once)
+    state = _state(_one_per_ls(range(1, 26)), harvest_state={"anchor": 1, "rolling_end": 10})
     first = harvest_plan.plan_harvests(state, policy, BY_LUMI)
-    assert _windows(first) == [(1, 10)]  # [21, 30] waits behind [11, 20]
-    assert first.harvest_state["rolling_end"] == 10
+    assert first.batches == () and first.harvest_state["rolling_end"] == 10
 
-    assert _windows(harvest_plan.plan_harvests(_after(state, first), policy, BY_LUMI)) == [(11, 20), (21, 30)]
+    assert _windows(harvest_plan.plan_harvests(_after(state, first), policy, BY_LUMI)) == [(11, 25)]
+
+
+def test_a_full_tile_of_max_is_past_the_hooks_deadline():
+    """min 10, max 20, a hook that vetoes everything: LS 11-25 wait for it, but a tile of 20, LS 11-30, doesn't."""
+    asked = []
+
+    def never(candidate, state, policy):
+        asked.append((candidate.window.start, candidate.window.end))
+        return False
+
+    policy = HarvestPolicy(harvest_interval=HarvestInterval(min=10, max=20), trigger_hook=never)
+    state = _state(_one_per_ls(range(1, 26)), harvest_state={"anchor": 1, "rolling_end": 10})
+    assert harvest_plan.plan_harvests(state, policy, BY_RUN).batches == () and asked == [(1, 25)]
+
+    asked.clear()
+    state = dataclasses.replace(state, outputs=_one_per_ls(range(1, 31)))
+    assert _windows(harvest_plan.plan_harvests(state, policy, BY_RUN)) == [(1, 30)] and asked == []
 
 
 def test_the_hook_is_not_asked_about_a_window_whose_payload_could_never_be_uploaded():
@@ -604,7 +656,7 @@ def test_without_harvest_or_upload_blocks_the_policies_are_the_defaults():
 
 
 def test_a_harvest_block_is_read_with_its_hook_imported():
-    harvest = {"window_range": {"last_ls": 4}, "trigger_interval": 4, "trigger_interval_strict": True,
+    harvest = {"window_range": {"last_ls": 4}, "harvest_interval": {"min": 4, "max": 4, "grid": True},
                "min_available_percent": [50, 100], "trigger_hook": "ngt_calibration_loop.harvest_hooks:only_at_run_end",
                "max_parallel": 2, "max_active_runs": 3}
     policy = harvest_plan.policy_from_config(_config(harvest=harvest, upload={"iov": "lumi"}))
@@ -616,6 +668,20 @@ def test_a_harvest_block_is_read_with_its_hook_imported():
 
 
 @pytest.mark.parametrize(
+    "harvest_interval, expected",
+    [
+        ({}, HarvestInterval()),
+        ({"min": 10}, HarvestInterval(min=10)),
+        ({"unit": "processed_ls", "min": 10, "max": 30}, HarvestInterval(unit="processed_ls", min=10, max=30)),
+        ({"min": 10, "grid": True}, HarvestInterval(min=10, grid=True)),
+    ],
+)
+def test_a_harvest_interval_takes_the_defaults_for_the_keys_it_leaves_out(harvest_interval, expected):
+    policy = harvest_plan.policy_from_config(_config(harvest={"harvest_interval": harvest_interval}))
+    assert policy.harvest_interval == expected
+
+
+@pytest.mark.parametrize(
     "harvest, key",
     [
         ({"window_range": None}, "window_range"),
@@ -623,9 +689,14 @@ def test_a_harvest_block_is_read_with_its_hook_imported():
         ({"window_range": {"last_ls": 0}}, "window_range"),
         ({"window_range": {"last_ls": "10"}}, "window_range"),
         ({"window_range": {"last_ls": 4, "from_run_start": True}}, "window_range"),
-        ({"trigger_interval": 0}, "trigger_interval"),
-        ({"trigger_interval": 2.5}, "trigger_interval"),
-        ({"trigger_interval_strict": "yes"}, "trigger_interval_strict"),
+        ({"harvest_interval": {"unit": "luminosity"}}, "harvest_interval.unit"),
+        ({"harvest_interval": {"min": 0}}, "harvest_interval.min"),
+        ({"harvest_interval": {"min": 2.5}}, "harvest_interval.min"),
+        ({"harvest_interval": {"min": 10, "max": 5}}, "harvest_interval.max"),
+        ({"harvest_interval": {"max": "10"}}, "harvest_interval.max"),
+        ({"harvest_interval": {"grid": "yes"}}, "harvest_interval.grid"),
+        ({"harvest_interval": {"grid": True, "unit": "processed_ls"}}, "harvest_interval.grid"),
+        ({"harvest_interval": {"grid": True, "min": 10, "max": 20}}, "harvest_interval.grid"),
         ({"min_available_percent": []}, "min_available_percent"),
         ({"min_available_percent": [100, 50]}, "min_available_percent"),
         ({"min_available_percent": [50, 50]}, "min_available_percent"),
@@ -655,9 +726,18 @@ def test_a_wrong_upload_value_names_the_calibration_and_the_key(upload, key):
         harvest_plan.upload_policy_from_config(_config(upload=upload))
 
 
-@pytest.mark.parametrize("harvest, problem", [({"sise": 10}, "has no key sise"), ([1, 2], "must be a mapping")])
+@pytest.mark.parametrize(
+    "harvest, problem",
+    [
+        ({"sise": 10}, "harvest has no key sise"),
+        ([1, 2], "harvest must be a mapping"),
+        ({"trigger_interval": 10}, "harvest has no key trigger_interval"),  # before harvest_interval
+        ({"harvest_interval": {"every": 10}}, "harvest.harvest_interval has no key every"),
+        ({"harvest_interval": 10}, "harvest.harvest_interval must be a mapping"),
+    ],
+)
 def test_a_harvest_block_with_an_unknown_key_or_no_mapping_is_wrong(harvest, problem):
-    with pytest.raises(ValueError, match=rf"^EcalPedestals: step_4_config\.harvest {problem}"):
+    with pytest.raises(ValueError, match=rf"^EcalPedestals: step_4_config\.{problem}"):
         harvest_plan.policy_from_config(_config(harvest=harvest))
 
 

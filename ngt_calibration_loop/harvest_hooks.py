@@ -13,7 +13,8 @@ window and threshold rules, before deduplication, and nowhere else.
 - policy, the calibration's harvest_plan.HarvestPolicy.
 
 True lets the window through. False vetoes it for this pass only: the next pass offers it again. A vetoed rolling
-window also ends the pass's rolling windows there, so that none after it moves the rolling end past it. A hook should
+window also ends the pass's rolling windows there, so that none after it moves the rolling end past it. A new rolling
+window that's a full tile of the harvest_interval's max is past the deadline: the hook isn't asked about it. A hook should
 only look, and change nothing: it can be asked about the same window again, in a pass that plans nothing
 (harvest_plan.close_finished_runs checks a run that way before it closes it).
 

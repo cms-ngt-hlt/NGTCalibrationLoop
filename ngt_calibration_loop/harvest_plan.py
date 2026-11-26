@@ -9,18 +9,21 @@ on or it becomes complete, never the same files twice, and once more at the run'
 
 Windows (candidate_windows). A harvest covers a window as window_range says: from_run_start, the whole run so far, from
 the lowest LS known (handed out or available), which a late file can still lower; or {last_ls: S}, the S LS ending at
-the window's end, a window of a size. The windows' ends are laid from the
-anchor L0, the lowest LS the run handed out (before any, the lowest available), frozen the first time the planner
-plans with data, so that the windows stay put; a window of a size never starts before L0, unless it lies below it. N
-is the newest LS available, I the trigger_interval.
-- Strict, a fixed grid: windows end at L0 - 1 + k*I. Every one ending by N is a candidate on every pass, so a late LS
-  can still fill an old one; the partial tail waits. LS handed out below L0 after it was frozen get the grid's windows
-  on down from it.
-- Rolling, the default: once N is at least I past E, the end of the last window made (L0 - 1 at first), windows end
-  at E + I, E + 2I, ... as long as another I fits before N, and a last one ends at N. In order: a tile below its first
-  threshold is skipped for good (rolling favours the newest data), while the last window below it, or any window the
-  hook vetoes, ends the pass there, to come again next pass. A window made stays a candidate for its later thresholds.
-  LS that come below L0 after it was frozen are in no rolling window of a size.
+the window's end, a window of a size. The windows' ends are laid from the anchor L0, the lowest LS the run handed out
+(before any, the lowest available), frozen the first time the planner plans with data, so that the windows stay put; a
+window of a size never starts before L0, unless it lies below it. N is the newest LS available. How far apart the ends
+are is the harvest_interval's: its min and max are counted in its unit, LS numbers (ls) or LS with data
+(processed_ls), a file of several LS moving them on by as many.
+- A fixed grid (grid: true): windows end at L0 - 1 + k*min. Every one ending by N is a candidate on every pass, so a
+  late LS can still fill an old one; the partial tail waits. LS handed out below L0 after it was frozen get the grid's
+  windows on down from it.
+- Rolling, the default (_rolling_ends): past E, the end of the last window made (L0 - 1 at first), the units up to N
+  are cut into full tiles of max, as many as fit, and the rest, if it's at least min, makes one more window, ending at
+  N; a rest below min waits for more. With no max, there are no tiles: one window ends at N once N is min units past
+  E. In order: a tile below its first threshold is skipped for good (rolling favours the newest data), while the
+  pass's last new window below it, or any window the hook vetoes, ends the pass there, to come again next pass. A full
+  tile of max is past the hook's deadline: its veto doesn't hold it. A window made stays a candidate for its later
+  thresholds. LS that come below L0 after it was frozen are in no rolling window of a size.
 - The run-end window, if run_end_window is on: once the run is final, the window ending at N, the last LS with data,
   once, whatever the grid or the interval, but still subject to its first threshold and the hook. Nothing arrives
   once a run is final, so a run-end window below its threshold then is given up. A run is final once runEnd.log is
@@ -94,6 +97,8 @@ GRID, ROLLING, RUN_END = "grid", "rolling", "run_end"
 IOV_RUN, IOV_LUMI = "run", "lumi"
 # What a window covers (WindowRange).
 FROM_RUN_START, LAST_LS = "from_run_start", "last_ls"
+# What a harvest interval is counted in (HarvestInterval): LS numbers, or LS with data.
+UNIT_LS, UNIT_PROCESSED_LS = "ls", "processed_ls"
 # How many harvests of a batch may start, in all, before it's marked failed: two harvest DAG runs' worth of a task's
 # tries (LAUNCH_RETRY_KWARGS), so that a transient failure has its Airflow retries and one more DAG run.
 MAX_ATTEMPTS = 8
@@ -123,6 +128,7 @@ DONE_STATUSES = ("ok", "failed", "skipped")
 
 # What a planning pass makes of a window.
 _BELOW, _HARVESTED, _VETOED, _APPROVED = "below its first threshold", "harvested at its stage", "vetoed", "approved"
+_DUE = "due, for the hook to say"
 _SUPERSEDED = "superseded by a later window harvested"
 
 
@@ -146,12 +152,24 @@ class WindowRange:
 
 
 @dataclass(frozen=True)
+class HarvestInterval:
+    """step_4_config.harvest.harvest_interval, how far a window's end moves on from the last one's, in `unit`s: LS
+    numbers (ls) or LS with data (processed_ls). Rolling, no window ends less than `min` units on, and a backlog is cut
+    into tiles of `max` (None: no tiles, one window to the newest LS), which a hook can't veto. grid: windows end on a
+    fixed grid every `min` LS instead (unit ls, and max None or min). See the module docstring."""
+
+    unit: str = UNIT_LS
+    min: int = 1
+    max: Optional[int] = None
+    grid: bool = False
+
+
+@dataclass(frozen=True)
 class HarvestPolicy:
     """step_4_config.harvest, checked: see the module docstring. trigger_hook is the hook itself, imported."""
 
     window_range: WindowRange = WindowRange()  # from_run_start
-    trigger_interval: int = 1
-    trigger_interval_strict: bool = False
+    harvest_interval: HarvestInterval = HarvestInterval()  # rolling, a window each time the newest LS moves on
     min_available_percent: Tuple[int, ...] = (1, 100)
     run_end_window: bool = True
     trigger_hook: Callable[..., bool] = harvest_hooks.always
@@ -175,11 +193,10 @@ class UploadPolicy:
 
 def policy_from_config(calib_config):
     """A calibration's harvest policy, from its step_4_config.harvest: the defaults where that says nothing."""
-    block = _Block(calib_config, "harvest", HarvestPolicy)
+    block = _Block.of(calib_config, "harvest", HarvestPolicy)
     return HarvestPolicy(
         window_range=block.window_range("window_range"),
-        trigger_interval=block.integer("trigger_interval", minimum=1),
-        trigger_interval_strict=block.flag("trigger_interval_strict"),
+        harvest_interval=block.harvest_interval("harvest_interval"),
         min_available_percent=block.percentages("min_available_percent"),
         run_end_window=block.flag("run_end_window"),
         trigger_hook=block.hook("trigger_hook"),
@@ -191,18 +208,22 @@ def policy_from_config(calib_config):
 
 def upload_policy_from_config(calib_config):
     """A calibration's upload policy, from its step_4_config.upload: the defaults where that says nothing."""
-    block = _Block(calib_config, "upload", UploadPolicy)
+    block = _Block.of(calib_config, "upload", UploadPolicy)
     return UploadPolicy(iov=block.choice("iov", (IOV_RUN, IOV_LUMI)),
                         min_period_seconds=block.integer("min_period_seconds", minimum=0))
 
 
 class _Block:
-    """One block of a calibration's step_4_config, read key by key: a key it doesn't set takes the policy's default,
-    and an error names the calibration and the key."""
+    """One block of a calibration's step_4_config, or a mapping inside one, read key by key: a key it doesn't set
+    takes the policy's default, and an error names the calibration and the key."""
 
-    def __init__(self, calib_config, name, policy_class):
-        self.where = f"{calib_config.get('calibration_name', '?')}: step_4_config.{name}"
-        block = (calib_config.get("step_4_config") or {}).get(name)
+    @classmethod
+    def of(cls, calib_config, name, policy_class):
+        where = f"{calib_config.get('calibration_name', '?')}: step_4_config.{name}"
+        return cls(where, (calib_config.get("step_4_config") or {}).get(name), policy_class)
+
+    def __init__(self, where, block, policy_class):
+        self.where = where
         if block is None:
             block = {}
         if not isinstance(block, dict):
@@ -215,7 +236,7 @@ class _Block:
             raise HarvestPolicyError(f"{self.where} has no key {', '.join(unknown)}: its keys are {known}")
         self.values = dict(defaults, **block)
 
-    def _wrong(self, key, expected):
+    def wrong(self, key, expected):
         return HarvestPolicyError(f"{self.where}.{key} must be {expected}, not {self.values[key]!r}")
 
     def integer(self, key, minimum, optional=False):
@@ -223,19 +244,19 @@ class _Block:
         if optional and value is None:
             return None
         if not _is_int(value) or value < minimum:
-            raise self._wrong(key, f"an integer >= {minimum}" + (", or null" if optional else ""))
+            raise self.wrong(key, f"an integer >= {minimum}" + (", or null" if optional else ""))
         return value
 
     def flag(self, key):
         value = self.values[key]
         if not isinstance(value, bool):
-            raise self._wrong(key, "true or false")
+            raise self.wrong(key, "true or false")
         return value
 
     def percentages(self, key):
         value = self.values[key]
         if not _ascending_percentages(value):
-            raise self._wrong(key, "a non-empty list of integers from 1 to 100, in strictly ascending order")
+            raise self.wrong(key, "a non-empty list of integers from 1 to 100, in strictly ascending order")
         return tuple(value)
 
     def window_range(self, key):
@@ -247,12 +268,26 @@ class _Block:
             return WindowRange()
         if isinstance(value, dict) and set(value) == {LAST_LS} and _is_int(value[LAST_LS]) and value[LAST_LS] >= 1:
             return WindowRange(last_ls=value[LAST_LS])
-        raise self._wrong(key, f'"{FROM_RUN_START}", or {{{LAST_LS}: S}} with S an integer >= 1')
+        raise self.wrong(key, f'"{FROM_RUN_START}", or {{{LAST_LS}: S}} with S an integer >= 1')
+
+    def harvest_interval(self, key):
+        """A mapping of unit, min, max and grid, each key it doesn't set the default's."""
+        value = self.values[key]
+        if isinstance(value, HarvestInterval):  # the default
+            return value
+        block = _Block(f"{self.where}.{key}", value, HarvestInterval)
+        unit = block.choice("unit", (UNIT_LS, UNIT_PROCESSED_LS))
+        minimum = block.integer("min", minimum=1)
+        maximum = block.integer("max", minimum=minimum, optional=True)
+        grid = block.flag("grid")
+        if grid and (unit != UNIT_LS or maximum not in (None, minimum)):
+            raise block.wrong("grid", f'false unless unit is "{UNIT_LS}" and max is null or min')
+        return HarvestInterval(unit=unit, min=minimum, max=maximum, grid=grid)
 
     def choice(self, key, allowed):
         value = self.values[key]
         if value not in allowed:
-            raise self._wrong(key, " or ".join(f'"{option}"' for option in allowed))
+            raise self.wrong(key, " or ".join(f'"{option}"' for option in allowed))
         return value
 
     def hook(self, key):
@@ -265,14 +300,14 @@ class _Block:
 
         expected = 'an importable "module:function", or null'
         if not isinstance(value, str) or value.count(":") != 1:
-            raise self._wrong(key, expected)
+            raise self.wrong(key, expected)
         module_name, function_name = value.split(":")
         try:
             hook = getattr(importlib.import_module(module_name), function_name)
         except (ImportError, AttributeError, TypeError, ValueError) as exc:
-            raise self._wrong(key, expected) from exc
+            raise self.wrong(key, expected) from exc
         if not callable(hook):
-            raise self._wrong(key, expected)
+            raise self.wrong(key, expected)
         return hook
 
 
@@ -717,7 +752,7 @@ def candidate_windows(state, policy):
     made before, then the new ones), then the run-end window. None without an anchor or anything available."""
     if state.anchor is None or state.newest is None:
         return []
-    windows = _grid_windows(state, policy) if policy.trigger_interval_strict else _rolling_windows(state, policy)
+    windows = _grid_windows(state, policy) if policy.harvest_interval.grid else _rolling_windows(state, policy)
     run_end = _run_end_window(state, policy)
     if run_end is not None:
         windows.add(run_end)
@@ -734,9 +769,9 @@ def _window(state, policy, end, kind):
 
 
 def _grid_windows(state, policy):
-    """The grid's windows ending by N, their ends at L0 - 1 + k*I: from L0 up, and on down from it, for LS that came
+    """The grid's windows ending by N, their ends at L0 - 1 + k*min: from L0 up, and on down from it, for LS that came
     below the anchor after it was frozen (only sized windows need to: whole-run ones start at the lowest LS known)."""
-    interval = policy.trigger_interval
+    interval = policy.harvest_interval.min
     ends = list(range(state.anchor - 1 + interval, state.newest + 1, interval))
     if policy.size is not None and state.lowest_known < state.anchor:
         below = range(state.anchor - 1, state.lowest_known - 1, -interval)
@@ -745,13 +780,28 @@ def _grid_windows(state, policy):
 
 
 def _rolling_windows(state, policy):
+    """The rolling windows made before, then the new ones (_rolling_ends)."""
     windows = {record.window for record in state.records if record.window.kind == ROLLING}
-    rolling_end, interval = state.rolling_end, policy.trigger_interval
-    if state.newest - rolling_end >= interval:
-        tile_ends = range(rolling_end + interval, state.newest - interval + 1, interval)
-        windows.update(_window(state, policy, end, ROLLING) for end in tile_ends)
-        windows.add(_window(state, policy, state.newest, ROLLING))
+    tiles, rest = _rolling_ends(state, policy)
+    windows.update(_window(state, policy, end, ROLLING) for end in tiles + ([rest] if rest is not None else []))
     return windows
+
+
+def _rolling_ends(state, policy):
+    """The ends of the new rolling windows past E, counted in the interval's unit (LS numbers, or LS with data): those
+    of the full tiles of `max` units that fit before N, then the rest's, at N, if the rest is at least `min` units (with
+    no max, all of it is the rest), else None, the rest waiting for more. ([], None) before the first pass with data."""
+    interval = policy.harvest_interval
+    if state.rolling_end is None or state.newest is None:
+        return [], None
+    if interval.unit == UNIT_LS:
+        points = range(state.rolling_end + 1, state.newest + 1)
+    else:
+        points = [ls for ls in sorted(state.ls_available) if ls > state.rolling_end]
+
+    tiles = [] if interval.max is None else [points[k - 1] for k in range(interval.max, len(points) + 1, interval.max)]
+    rest = len(points) - len(tiles) * (interval.max or 0)
+    return tiles, points[-1] if rest >= interval.min else None
 
 
 def _run_end_window(state, policy):
@@ -795,6 +845,11 @@ def plan_harvests(state, policy, upload_policy, live=frozenset()):
             progress.note(window, _SUPERSEDED)
             continue
         outcome, candidate = _assess(state, policy, window, available, tuple(previous.get(_window_key(window), ())))
+        # The hook's one call, after the window and threshold rules and before deduplication (see harvest_hooks),
+        # unless the window is past the deadline, a full tile of the interval's max.
+        if outcome == _DUE:
+            approved_now = progress.past_deadline(window) or policy.trigger_hook(candidate, state, policy)
+            outcome = _APPROVED if approved_now else _VETOED
         if outcome == _APPROVED:
             approved.append(candidate)
         progress.note(window, outcome)
@@ -813,7 +868,7 @@ def _window_key(window):
 
 
 def _assess(state, policy, window, available, previous):
-    """A window's stage, whether that makes it due, and then the hook's say: the outcome, and the candidate if due."""
+    """A window's stage and whether that makes it due: the outcome, and the candidate if it's due, for the hook."""
     low, high = bisect.bisect_left(available, window.start), bisect.bisect_right(available, window.end)
     lumisections = available[low:high]
     stage = stage_of(len(lumisections), window.length, policy.min_available_percent)
@@ -825,10 +880,7 @@ def _assess(state, policy, window, available, previous):
     candidate = HarvestCandidate(window=window, files=_inputs(state.outputs, window),
                                  lumisections_available=frozenset(lumisections),
                                  percent=100 * len(lumisections) // window.length, threshold=stage, previous=previous)
-    # The hook's one call, after the window and threshold rules and before deduplication: see harvest_hooks.
-    if policy.trigger_hook(candidate, state, policy):
-        return _APPROVED, candidate
-    return _VETOED, candidate
+    return _DUE, candidate
 
 
 def _inputs(outputs, window):
@@ -849,6 +901,9 @@ class _Pass:
         self.skipped = list(state.harvest_state.get("skipped", []))
         self.run_end_planned = bool(state.harvest_state.get("run_end_planned"))
         self.run_end_offered = False
+        tiles, rest = ([], None) if policy.harvest_interval.grid else _rolling_ends(state, policy)
+        self.tiles = frozenset(tiles)
+        self.head = rest if rest is not None else max(tiles, default=None)  # the end of the pass's last new window
 
     def _new_rolling(self, window):
         return window.kind == ROLLING and window.end > self.state.rolling_end
@@ -856,6 +911,10 @@ class _Pass:
     def passes_over(self, window):
         """Whether this pass leaves the window to the next: a new rolling one, after another stopped them."""
         return self.rolling_stopped and self._new_rolling(window)
+
+    def past_deadline(self, window):
+        """Whether the window is a new full tile of the interval's max, which the hook can't hold back."""
+        return self._new_rolling(window) and window.end in self.tiles
 
     def note(self, window, outcome):
         """What a window's outcome changes: the rolling end, the windows given up, whether the run's end is handled."""
@@ -867,7 +926,7 @@ class _Pass:
             if outcome == _BELOW:
                 self.skipped.append([window.start, window.end])
         elif self._new_rolling(window):
-            if outcome == _VETOED or (outcome == _BELOW and window.end == self.state.newest):
+            if outcome == _VETOED or (outcome == _BELOW and window.end == self.head):
                 self.rolling_stopped = True  # it comes again next pass, and the rolling end stays before it
                 return
             if outcome == _BELOW:
@@ -891,7 +950,7 @@ class _Pass:
         harvest_state = dict(self.state.harvest_state)
         if self.state.newest is not None:
             harvest_state["anchor"] = self.state.anchor
-        if not self.policy.trigger_interval_strict and self.rolling_end is not None:
+        if not self.policy.harvest_interval.grid and self.rolling_end is not None:
             harvest_state["rolling_end"] = self.rolling_end
 
         run_end_planned = self.run_end_planned
