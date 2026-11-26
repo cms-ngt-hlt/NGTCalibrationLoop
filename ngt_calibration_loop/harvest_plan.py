@@ -4,8 +4,9 @@ pending_uploads, both close_finished_runs, run_step.harvest_batch and upload_bat
 that crashed is simply planned again.
 
 The policy is a calibration's step_4_config.harvest and step_4_config.upload blocks (policy_from_config,
-upload_policy_from_config). Their defaults keep today's behaviour: the whole run so far, each time its newest LS moves
-on or it becomes complete, never the same files twice, and once more at the run's end if that adds anything.
+upload_policy_from_config). Their defaults: the whole run so far, each time its newest LS moves on or it becomes
+complete, never the same files twice, and once more at the run's end if that adds anything; each uploaded at the last
+LS it holds (last_harvested_ls).
 
 Windows (candidate_windows). A harvest covers a window as window_range says: from_run_start, the whole run so far, from
 the lowest LS known (handed out or available), which a late file can still lower; or {last_ls: S}, the S LS ending at
@@ -47,11 +48,11 @@ The hook (harvest_hooks) is asked about each due window, and only there; its vet
 
 Deduplication, per IOV. A due window the hook let through is dropped if its files are those of a harvest already
 planned or made (failed ones too: the same job directory); or if, within its IOV, they're a subset of a harvest's or a
-proper subset of another window's of the pass. Windows of a pass with the same files keep, under iov run, the later
-one; under the LS IOVs the earlier, whose since then covers the later's LS too (under last_harvested_ls the same files
-are the same IOV anyway). So under the LS IOVs, a window whose files are a subset of another window's of another IOV
-is still harvested. The run-end window alone isn't dropped for the files of a batch
-of another window that failed for good: it harvests them once more, as its own. It's handled once it's planned, or
+proper subset of another window's of the pass. Windows of a pass with the same files keep the later one, the run-end
+window if it's one of them; under first_harvested_ls the earlier, whose since then covers the later's LS too (under
+the other two the same files are the same IOV). So under the LS IOVs, a window whose files are a subset of another
+window's of another IOV is still harvested. The run-end window alone isn't dropped for the files of a batch of another
+window that failed for good: it harvests them once more, as its own. It's handled once it's planned, or
 once a finished harvest holds its files; held only by a batch still to be harvested, it waits for that one's outcome.
 
 Retries. A batch still without its result when the planner plans again has failed, or never started, unless the pass
@@ -194,7 +195,7 @@ class UploadPolicy:
     """step_4_config.upload, checked: see the module docstring's IOVs. min_period_seconds is for the upload DAG: at
     most one run per period."""
 
-    iov: str = IOV_RUN
+    iov: str = IOV_LAST_LS
     since_offset: int = 0  # under the LS IOVs: how many LS before the window's first or last the since is
     min_period_seconds: int = 0
 
@@ -1063,11 +1064,12 @@ def _deduplicate(candidates, records, upload_policy):
     survivors = [candidate for candidate in candidates if not _planned_already(candidate, records)
                  and not _held_already(candidate, standing, upload_policy)]
 
-    # Within the pass, the same files would make the same payload. Under iov run the later window keeps them, the
-    # furthest end; under the LS IOVs the earlier one, whose since then covers the later one's LS too.
+    # Within the pass, the same files would make the same payload. The later window keeps them, the furthest end (the
+    # run-end window, if it's one), at the same since: the same files are the same IOV under iov run and
+    # last_harvested_ls. Under first_harvested_ls the earlier one, whose since then covers the later one's LS too.
     keep = {}
     for candidate in sorted(survivors, key=lambda candidate: _order(candidate.window),
-                            reverse=upload_policy.iov != IOV_RUN):
+                            reverse=upload_policy.iov == IOV_FIRST_LS):
         keep[candidate.files] = candidate
     # Latest first, so that a nest of whole-run windows finds the one holding the others at once.
     unique = sorted(keep.values(), key=lambda candidate: _order(candidate.window), reverse=True)

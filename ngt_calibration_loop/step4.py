@@ -123,7 +123,7 @@ def prepare_harvesting_job(ctx: RunContext, files_to_process, since=_RUN_SINCE) 
     Returns None if nothing to process.
 
     `since` is what the metadata says, None (no since) included. By default it's the run's, as the original loops
-    have it: harvest_plan.since_for under the default upload policy, the run number, or None for BeamSpot. A planned
+    have it: harvest_plan.since_for under upload iov run, the run number, or None for BeamSpot. A planned
     batch's comes from its calibration's upload policy (run_step.harvest_batch)."""
     found = harvest_job_dir(ctx, files_to_process)
     if found is None:
@@ -137,7 +137,8 @@ def prepare_harvesting_job(ctx: RunContext, files_to_process, since=_RUN_SINCE) 
     conf_upload = conf_step4["upload_metadata"]
 
     if since is _RUN_SINCE:
-        since = harvest_plan.since_for(ctx.calibration_name, ctx.run_number, harvest_plan.UploadPolicy())
+        run_policy = harvest_plan.UploadPolicy(iov=harvest_plan.IOV_RUN)
+        since = harvest_plan.since_for(ctx.calibration_name, ctx.run_number, run_policy)
 
     metadata = {
         "destinationDatabase": conf_upload["destinationDatabase"],

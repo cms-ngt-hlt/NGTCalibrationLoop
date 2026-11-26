@@ -69,7 +69,8 @@ step_4_config:
     max_parallel_harvest_plans: 1    # Harvest DAG runs at once: above 1, one plans while another harvests
     min_period_seconds: 0            # Airflow 3.4: at most one harvest DAG run per period; 0: no limit
   upload:
-    iov: last_harvested_ls           # run: since = the run (none for BeamSpot); first_harvested_ls, last_harvested_ls:
-                                     # run << 32 | the window's first LS, or the last its files hold, minus since_offset
+    iov: last_harvested_ls           # last_harvested_ls, the default: since = run << 32 | the last LS its files
+                                     # hold minus since_offset; first_harvested_ls: the window's first LS instead;
+                                     # run: since = the run (none for BeamSpot)
     since_offset: 5                  # Under the LS IOVs: how many LS before that LS the since is (at least LS 1)
     min_period_seconds: 0            # Airflow 3.4: at most one upload DAG run per period; 0: no limit

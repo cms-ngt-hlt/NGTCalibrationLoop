@@ -419,12 +419,12 @@ def test_the_last_lumisection_is_omss_else_the_highest_handed_out_else_the_newes
 # --- deduplication and retries ----------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("upload_policy, window", [(BY_RUN, (11, 20)), (BY_FIRST_LS, (1, 10)), (BY_LAST_LS, (1, 10))],
+@pytest.mark.parametrize("upload_policy, window", [(BY_RUN, (11, 20)), (BY_FIRST_LS, (1, 10)), (BY_LAST_LS, (11, 20))],
                          ids=["run", "first_ls", "last_ls"])
 def test_windows_with_the_same_files_are_harvested_once(upload_policy, window):
     """A file holding LS 1-20 is all that two grid windows have. Under iov run the later window keeps it; under
     first_harvested_ls the earlier, whose since then covers both windows' LS; under last_harvested_ls both are the IOV
-    of LS 20, and the earlier keeps it as well."""
+    of LS 20, and the later keeps it, as under iov run."""
     policy = _sized(10, 10, strict=True)
     plan = harvest_plan.plan_harvests(_state({_output(1, 20): frozenset(range(1, 21))}), policy, upload_policy)
     assert _windows(plan) == [window]
@@ -689,7 +689,7 @@ EVERY_10_LS = HarvestPolicy(harvest_interval=HarvestInterval(min=10, max=10))
     "calibration, policy, upload_policy",
     [
         ("EcalPedestals", EVERY_10_LS, BY_LAST_LS),
-        ("BeamSpot", HarvestPolicy(), UploadPolicy()),  # ByLumi: its harvester sets its IOVs itself
+        ("BeamSpot", HarvestPolicy(), BY_RUN),  # ByLumi: its harvester sets its IOVs itself
         ("SiStripBad", EVERY_10_LS, BY_LAST_LS),
     ],
 )
@@ -788,7 +788,7 @@ def test_an_upload_block_is_read():
         ({"min_period_seconds": -5}, "min_period_seconds"),
         ({"iov": "last_harvested_ls", "since_offset": -1}, "since_offset"),
         ({"iov": "last_harvested_ls", "since_offset": 2.5}, "since_offset"),
-        ({"since_offset": 5}, "since_offset"),  # under iov run, the default
+        ({"iov": "run", "since_offset": 5}, "since_offset"),
     ],
 )
 def test_a_wrong_upload_value_names_the_calibration_and_the_key(upload, key):
