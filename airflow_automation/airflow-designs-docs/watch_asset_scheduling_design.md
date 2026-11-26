@@ -283,20 +283,22 @@ upload DAG run: the events are only the wake-up. All of the rules are the librar
 wrapper.
 
 **The policy** is the calibration's YAML, `step_4_config.harvest` and `step_4_config.upload`. Their
-defaults, which the shipped YAMLs spell out, keep the per-file Step 4's intent: the whole run so far,
+defaults, which BeamSpot's YAML spells out, keep the per-file Step 4's intent: the whole run so far,
 whenever something new is there, never the same files twice, and once more at the run's end.
+EcalPedestals and SiStripBad harvest the whole run every 10 LS instead, and upload it at the last
+LS harvested minus 5.
 
 | Key | What it says |
 |---|---|
-| `harvest.size` | LS per window; `null`: the whole run so far |
-| `harvest.trigger_interval`, `trigger_interval_strict` | LS between window ends: on a fixed grid from the run's first LS (strict), or rolling, the last window ending at the newest LS |
+| `harvest.window_range` | What a window covers: `from_run_start`, the whole run so far; `{last_ls: N}`, its last N LS |
+| `harvest.harvest_interval` | How far each window's end moves on, in `unit`s (`ls`, or `processed_ls`: LS with data): rolling, a backlog in full tiles of `max`, and the rest, if it's at least `min`, in one more window ending at the newest LS, else waiting; with no `max`, one window to the newest LS once it's `min` on. `grid: true`: windows on a fixed grid every `min` LS from the run's first |
 | `harvest.min_available_percent` | Thresholds: each entry harvests a window again once that share of its LS is available |
 | `harvest.run_end_window` | Once the run is over, a last window ending at its last LS, whatever the grid or interval |
 | `harvest.trigger_hook` | A `module:function` that can veto a window the rules say is due (`harvest_hooks.py`): the one place for a calibration's own logic |
 | `harvest.max_parallel` | Harvests at once, across the DAG's runs: the mapped `harvest`'s `max_active_tis_per_dag`, read when the DAG is parsed |
 | `harvest.max_active_runs` | Harvest DAG runs at once, 1 by default: above 1, a run plans and harvests while an earlier one still harvests (below) |
 | `harvest.min_period_seconds` | At most one harvest DAG run per period, with Airflow 3.4, in place of its timer (below) |
-| `upload.iov` | `run`: one IOV per run, since = the run; `lumi`: one per window, since = `run << 32` \| its first LS |
+| `upload.iov`, `upload.since_offset` | `run`: one IOV per run, since = the run; `first_harvested_ls`: one per window start, since = `run << 32` \| its first LS minus `since_offset`; `last_harvested_ls`: since = `run << 32` \| the last LS its files hold minus `since_offset`, and sinces only move forward |
 | `upload.min_period_seconds` | At most one upload DAG run per period, with Airflow 3.4, in place of its timer (below) |
 
 **The harvest DAG's tasks:**
