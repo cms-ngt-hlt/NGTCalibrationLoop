@@ -819,6 +819,7 @@ def test_steps_run_in_pods_from_the_template_when_the_deployment_gives_one(monke
     assert upload.operator_class.__name__ == "PythonOperator"
 
 
+@pytest.mark.usefixtures("default_harvest_policies")
 def test_in_a_pod_a_planned_harvest_is_run_steps_command_line(isolated_env, job_runner):
     """What a harvest's pod runs, `python3 -m ngt_calibration_loop.run_step <its arguments>`, harvests the batch."""
     ctx = _seed_run("EcalPedestals", 398601)
@@ -834,6 +835,7 @@ def test_in_a_pod_a_planned_harvest_is_run_steps_command_line(isolated_env, job_
     assert harvest_plan.read_record(job_dir).payload == str(job_dir / "NGTCalibEcalPedestals.db")
 
 
+@pytest.mark.usefixtures("default_harvest_policies")
 def test_plan_harvests_leaves_a_batch_to_the_dag_run_still_harvesting_it(isolated_env, caplog):
     """harvest.max_active_runs above 1: run b plans while run a, which planned LS 51's batch, may still harvest it."""
     ctx = _seed_run("EcalPedestals", 398601)
@@ -850,6 +852,7 @@ def test_plan_harvests_leaves_a_batch_to_the_dag_run_still_harvesting_it(isolate
     assert "The state of ngt_watch_x's run run b can't be read" in caplog.text
 
 
+@pytest.mark.usefixtures("default_harvest_policies")
 def test_a_retried_plan_harvests_harvests_what_its_failed_try_planned(isolated_env, monkeypatch):
     """Its first try wrote the batch, then failed: the retry, in the same DAG run, which is running, has it to harvest."""
     ctx = _seed_run("EcalPedestals", 398601)
@@ -918,6 +921,7 @@ def _run_harvest_and_upload_dags():
     return SimpleNamespace(planned=planned, payloads=payloads, uploads=uploads, closed=closed)
 
 
+@pytest.mark.usefixtures("default_harvest_policies")
 def test_two_files_through_the_process_and_harvest_dags_harvested_and_uploaded_once_each(
         isolated_env, fake_eos, job_runner):
     ctx = _seed_run("EcalPedestals", 398601)
@@ -1001,6 +1005,7 @@ def _harvester_writes(job_dir):
     Path(job_dir, "NGTCalibEcalPedestals.db").write_bytes(f"(FAKE) payload of {Path(job_dir).name}".encode())
 
 
+@pytest.mark.usefixtures("default_harvest_policies")
 def test_an_upload_takes_its_payload_from_the_batch_planned_even_once_step_3_made_more(isolated_env, job_runner):
     """Found live with the per-file Step 4: its upload worked out the harvest's job directory again from the Step 3
     outputs there by then, and with one more it named a directory whose harvest hadn't run. A planned batch's upload
@@ -1020,6 +1025,7 @@ def test_an_upload_takes_its_payload_from_the_batch_planned_even_once_step_3_mad
                                                                            ("UPLOAD.sh", job_dir)]
 
 
+@pytest.mark.usefixtures("default_harvest_policies")
 def test_a_batch_harvested_without_a_payload_says_so_and_makes_no_upload(isolated_env, job_runner):
     ctx = _seed_run("EcalPedestals", 398601)
     _step3_outputs(ctx.working_dir, 51)
