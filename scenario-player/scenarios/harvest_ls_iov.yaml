@@ -1,0 +1,24 @@
+# One run harvested every 10 LS (EcalPedestals' YAML), from files of 10 LS: each upload is the whole run so far, at
+# its last LS minus 5 (each harvest job's uploaded.json has the since: 55, 65, 75, 85, then 92 at the run's end).
+runs:
+  - calibrations: [EcalPedestals]
+    run: 399100
+    start_offset: 0
+    lumisections:
+      - {ls: 51-60, after: 0}
+      - {ls: 61-70, after: 60}
+      - {ls: 71-80, after: 60}
+      - {ls: 81-90, after: 60}
+      - {ls: 91-97, after: 60}
+    end_after: 30
+
+expect:
+  settle_timeout: 900
+  quiet_for: 60
+  ordered: true
+  payloads:
+    - {calibration: EcalPedestals, run: 399100, lumisections: 51-60}
+    - {calibration: EcalPedestals, run: 399100, lumisections: 51-70}
+    - {calibration: EcalPedestals, run: 399100, lumisections: 51-80}
+    - {calibration: EcalPedestals, run: 399100, lumisections: 51-90}
+    - {calibration: EcalPedestals, run: 399100, lumisections: 51-97}
