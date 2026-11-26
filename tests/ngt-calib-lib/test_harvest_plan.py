@@ -941,6 +941,7 @@ def test_a_planned_batch_is_recorded_where_step4_harvests_the_same_files(isolate
     assert not list(working_dir.rglob("*.partial"))
 
 
+@pytest.mark.usefixtures("default_harvest_policies")
 def test_a_calibrations_runs_are_planned_uploaded_and_closed(isolated_env):
     working_dir = _latched_run(isolated_env)
     closed = isolated_env.data_dir / CALIBRATION / "run403600"
@@ -968,6 +969,7 @@ def test_a_calibrations_runs_are_planned_uploaded_and_closed(isolated_env):
     assert "closed" not in json.loads((working_dir / "harvest_state.json").read_text(encoding="utf-8"))
 
 
+@pytest.mark.usefixtures("default_harvest_policies")
 def test_a_batch_says_which_pass_planned_it_for_the_next_one_to_ask_about(isolated_env):
     working_dir = _latched_run(isolated_env)
     _step3_output(working_dir, 51)

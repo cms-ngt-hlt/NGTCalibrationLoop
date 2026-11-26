@@ -130,6 +130,22 @@ def isolated_env(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def default_harvest_policies(isolated_env):
+    """isolated_env, with its calibration YAMLs' step_4_config.harvest and .upload blocks left out: the planner's
+    defaults, a harvest each time the newest LS moves on, uploaded at the run's since. For the tests of how a batch is
+    planned, harvested and uploaded, with one or two LS, which a calibration's own interval (EcalPedestals': every 10
+    LS) would leave with nothing to plan."""
+    import yaml
+
+    for path in isolated_env.calib_yaml_dir.glob("*.yaml"):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for block in ("harvest", "upload"):
+            data["step_4_config"].pop(block, None)
+        path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return isolated_env
+
+
+@pytest.fixture
 def popen_calls(monkeypatch):
     """Replace subprocess.Popen everywhere with a recorder, so tests never try to
     actually launch cmsDriver/cmsRun/uploadConditions.py. Returns the list of

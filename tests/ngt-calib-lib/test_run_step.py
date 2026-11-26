@@ -19,6 +19,9 @@ from ngt_calibration_loop import harvest_plan, lineage, run_step, shell, step2, 
 CALIBRATION = "EcalPedestals"
 RUN = 398601
 
+# Batches of one or two LS: EcalPedestals' own interval, every 10 LS, would plan none of them.
+pytestmark = pytest.mark.usefixtures("default_harvest_policies")
+
 
 def _seed_run():
     start_time = datetime.now(timezone.utc) - timedelta(minutes=5)
