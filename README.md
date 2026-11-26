@@ -1062,8 +1062,8 @@ on a timer, to retry what an earlier run left).
 - `Asset("ngt://run-ends/<cal>")` x3 with a `RunEndWatcherTrigger` -- one event per run whose
   `runEnd.log` appeared.
 - `ngt_watch_harvest_<cal>` (`schedule=AssetAny(ngt://alcaprompt/<cal>, ngt://run-ends/<cal>)`,
-  and every 30 minutes) x3, `harvest.max_active_runs` runs at once (1 by default) -- Step 4's harvests for the
-  calibration: `plan_harvests >> harvest >> close_runs`. It plans from what's on disk which
+  and every 30 minutes) x3, `harvest.max_parallel_harvest_plans` runs at once (1 by default) --
+  Step 4's harvests for the calibration: `plan_harvests >> harvest >> close_runs`. It plans from what's on disk which
   windows of lumisections to harvest (`ngt_calibration_loop/harvest_plan.py`, as the
   calibration's `step_4_config.harvest` says: the whole run so far by default), one plan at a
   time, and harvests them, several at once, each announcing itself on

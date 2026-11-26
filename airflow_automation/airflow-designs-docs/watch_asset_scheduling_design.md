@@ -112,7 +112,7 @@ sequenceDiagram
 | Assets | **13, all static**: 7 with watchers (`ngt://runs`, `ngt://files/<cal>` ×3, `ngt://run-ends/<cal>` ×3), 6 fed by tasks (`ngt://alcaprompt/<cal>` ×3, `ngt://payloads/<cal>` ×3) |
 | Hand-offs | **Asset events only**, from watchers and tasks' outlets — no `trigger_dag_run`, no REST call from task code |
 | DAG count | **10** (1 primer + 3 process + 3 harvest + 3 upload) |
-| Harvests | Per calibration, windows of lumisections planned from what's on disk (§4), `harvest.max_active_runs` harvest DAG runs at once (1 by default) |
+| Harvests | Per calibration, windows of lumisections planned from what's on disk (§4), `harvest.max_parallel_harvest_plans` harvest DAG runs at once (1 by default) |
 | Uploads | Per calibration, an upload DAG woken by each harvest as it ends, deciding per IOV (§4) |
 | Cron DAGs | **0**: the harvest and upload DAGs also wake on a timer, to retry what an earlier run left (§4) |
 | Dedup state | **`AssetStateStore`** watermark on each watched Asset (+ `step2`'s `allLSProcessed.log`); the harvest planner's records beside each harvest |
@@ -144,7 +144,7 @@ flowchart TB
     P2 -- "announce: the file's pass is over" --> A2
     FW2 -. "disk state:\nrunEnd.log, saying why" .-> EW2
     EW2 -- "run N ended\n(one event per run)" --> E2
-    A2 -- "AssetAny (+ a timer)" --> H2["ngt_watch_harvest_ecalpedestals (harvest.max_active_runs at once)\nplan_harvests >> harvest (mapped) >> close_runs"]
+    A2 -- "AssetAny (+ a timer)" --> H2["ngt_watch_harvest_ecalpedestals (harvest.max_parallel_harvest_plans at once)\nplan_harvests >> harvest (mapped) >> close_runs"]
     E2 -- "AssetAny (+ a timer)" --> H2
     H2 -- "each harvest, once done" --> PL2
     PL2 -- "schedule (+ a timer)" --> U2["ngt_watch_upload_ecalpedestals (one run at a time)\nplan_uploads >> upload (mapped) >> close_runs"]
@@ -266,7 +266,7 @@ the disk, and a closed run plans nothing.
 
 ### `ngt_watch_harvest_<cal>` — `schedule=AssetAny(ngt://alcaprompt/<cal>, ngt://run-ends/<cal>)`, and a timer (×3)
 
-`plan_harvests >> harvest >> close_runs`, `harvest.max_active_runs` runs at once (1 by default):
+`plan_harvests >> harvest >> close_runs`, `harvest.max_parallel_harvest_plans` runs at once (1 by default):
 Step 4's harvests for the calibration's runs, each announced on `ngt://payloads/<cal>` as soon as it
 ends. §4.
 
@@ -282,11 +282,12 @@ upload DAG run: the events are only the wake-up. All of the rules are the librar
 `ngt_calibration_loop/harvest_plan.py`, whose module docstring has them in full; each task is a thin
 wrapper.
 
-**The policy** is the calibration's YAML, `step_4_config.harvest` and `step_4_config.upload`. Their
-defaults, which BeamSpot's YAML spells out, keep the per-file Step 4's intent: the whole run so far,
-whenever something new is there, never the same files twice, and once more at the run's end.
-EcalPedestals and SiStripBad harvest the whole run every 10 LS instead, and upload it at the last
-LS harvested minus 5.
+**The policy** is the calibration's YAML, `step_4_config.harvest` and `step_4_config.upload`. The
+harvest defaults, which BeamSpot's YAML spells out, keep the per-file Step 4's intent: the whole run
+so far, whenever something new is there, never the same files twice, and once more at the run's
+end. Each payload is uploaded by default at the last LS it holds; BeamSpot, whose harvester writes
+its own IOVs, says `iov: run`. EcalPedestals and SiStripBad harvest the whole run every 10 LS
+instead, and upload it at the last LS harvested minus 5.
 
 | Key | What it says |
 |---|---|
@@ -295,10 +296,10 @@ LS harvested minus 5.
 | `harvest.min_available_percent` | Thresholds: each entry harvests a window again once that share of its LS is available |
 | `harvest.run_end_window` | Once the run is over, a last window ending at its last LS, whatever the grid or interval |
 | `harvest.trigger_hook` | A `module:function` that can veto a window the rules say is due (`harvest_hooks.py`): the one place for a calibration's own logic |
-| `harvest.max_parallel` | Harvests at once, across the DAG's runs: the mapped `harvest`'s `max_active_tis_per_dag`, read when the DAG is parsed |
-| `harvest.max_active_runs` | Harvest DAG runs at once, 1 by default: above 1, a run plans and harvests while an earlier one still harvests (below) |
+| `harvest.max_parallel_harvest_jobs` | Harvests at once, across the DAG's runs: the mapped `harvest`'s `max_active_tis_per_dag`, read when the DAG is parsed |
+| `harvest.max_parallel_harvest_plans` | Harvest DAG runs at once, 1 by default: above 1, a run plans and harvests while an earlier one still harvests (below) |
 | `harvest.min_period_seconds` | At most one harvest DAG run per period, with Airflow 3.4, in place of its timer (below) |
-| `upload.iov`, `upload.since_offset` | `run`: one IOV per run, since = the run; `first_harvested_ls`: one per window start, since = `run << 32` \| its first LS minus `since_offset`; `last_harvested_ls`: since = `run << 32` \| the last LS its files hold minus `since_offset`, and sinces only move forward |
+| `upload.iov`, `upload.since_offset` | `last_harvested_ls`, the default: since = `run << 32` \| the last LS its files hold minus `since_offset`, and sinces only move forward; `first_harvested_ls`: one per window start, since = `run << 32` \| its first LS minus `since_offset`; `run`: one IOV per run, since = the run (BeamSpot's) |
 | `upload.min_period_seconds` | At most one upload DAG run per period, with Airflow 3.4, in place of its timer (below) |
 
 **The harvest DAG's tasks:**
@@ -306,7 +307,7 @@ LS harvested minus 5.
   harvest job directory, named after its files, with the DAG run that planned it. A backlog becomes
   several batches at once. It returns the mapped `harvest`'s arguments, `[]` if there's nothing to
   harvest. Plans are one at a time (`max_active_tis_per_dag=1`), however many runs are going.
-- `harvest` runs `run_step.harvest_batch` per batch, up to `max_parallel` at once, each in its own
+- `harvest` runs `run_step.harvest_batch` per batch, up to `max_parallel_harvest_jobs` at once, each in its own
   job directory. Its `result.json` says what it made: a payload, or none if the harvester found too
   little, which is an outcome, not a failure. As soon as it's done, its outlet's event on
   `ngt://payloads/<cal>`, `{run, window, job_dir, lumisections, sha256, payload}` (without the extra
@@ -335,7 +336,7 @@ retried upload that a newer payload overtook uploads nothing. Each harvest recor
 each upload `uploaded.json`, in its job directory, and once there they're returned rather than run
 again, so a retry after its pod finished does nothing twice.
 
-**Several harvest DAG runs at once** (`harvest.max_active_runs` above 1). A run plans and harvests
+**Several harvest DAG runs at once** (`harvest.max_parallel_harvest_plans` above 1). A run plans and harvests
 while an earlier one still harvests, so a harvest that fails or hangs holds back only its own DAG run.
 Plans stay one at a time, each from what the last one left, and a batch still without its result is
 left to the run that planned it while that run is going: `plan_harvests` asks Airflow, through the
@@ -426,7 +427,7 @@ the run watcher, `<working_dir>/_ngt_watch_emitted.log` for a file watcher,
   files got no run. The scheduler's `parallelism` and each DAG's `max_active_tasks` bound what runs at
   once instead. Airflow 3.4 queues one row per event, and with `batch_asset_events=False` makes a run
   per event, oldest first, as `max_active_runs` frees: the limit is a real bound there.
-- **The harvest DAGs run `harvest.max_active_runs` at once (1 by default), the upload DAGs one at a
+- **The harvest DAGs run `harvest.max_parallel_harvest_plans` at once (1 by default), the upload DAGs one at a
   time** (§4). On 3.4 a run takes every event queued while the last one was going
   (`batch_asset_events=True`). On 3.3.1 they defer, and some events wake no run of their own. That
   loses nothing, as each run plans from the disk, where what the event announced already is; only a
