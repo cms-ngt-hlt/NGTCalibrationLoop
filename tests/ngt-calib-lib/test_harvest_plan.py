@@ -19,7 +19,8 @@ from ngt_calibration_loop.harvest_plan import (HarvestInterval, HarvestPolicy, H
 CALIBRATION = "EcalPedestals"
 RUN = 403634
 WORKING_DIR = Path("data") / CALIBRATION / f"run{RUN}"
-BY_RUN, BY_LUMI = UploadPolicy(iov="run"), UploadPolicy(iov="lumi")
+BY_RUN, BY_FIRST_LS = UploadPolicy(iov="run"), UploadPolicy(iov="first_harvested_ls")
+BY_LAST_LS = UploadPolicy(iov="last_harvested_ls", since_offset=5)
 
 
 def _output(*lumisections):
@@ -161,10 +162,12 @@ def test_the_grids_partial_tail_waits():
     assert _windows(plan) == [(1, 10), (11, 20)]
 
 
-@pytest.mark.parametrize("upload_policy, harvested_again", [(BY_LUMI, True), (BY_RUN, False)], ids=["lumi", "run"])
+@pytest.mark.parametrize("upload_policy, harvested_again", [(BY_FIRST_LS, True), (BY_RUN, False), (BY_LAST_LS, False)],
+                         ids=["first_ls", "run", "last_ls"])
 def test_a_late_lumisection_fills_an_old_grid_window(upload_policy, harvested_again):
-    """Under iov lumi the window is an IOV of its own, so it's harvested again at its next threshold; under iov run
-    its payload would be behind the later window's upload, never to go."""
+    """Under first_harvested_ls the window is an IOV of its own, so it's harvested again at its next threshold; under
+    iov run its payload would be behind the later window's upload, never to go; under last_harvested_ls its IOV, LS 5,
+    is below the one uploaded, LS 15, and sinces only move forward."""
     policy = _sized(10, 10, strict=True, min_available_percent=(50, 100))
     state = _state(_one_per_ls(set(range(1, 21)) - {5}))
     first = harvest_plan.plan_harvests(state, policy, upload_policy)
@@ -191,16 +194,16 @@ def test_each_threshold_harvests_a_window_again_once():
 def test_a_rolling_tile_below_its_first_threshold_is_skipped_for_good_but_the_last_window_waits():
     policy = _sized(10, 10, min_available_percent=(50, 100))
     state = _state(_one_per_ls([1, 2] + list(range(11, 21)) + [30]))  # [1, 10] has 20%, [11, 20] all, [21, 30] 10%
-    first = harvest_plan.plan_harvests(state, policy, BY_LUMI)
+    first = harvest_plan.plan_harvests(state, policy, BY_FIRST_LS)
     assert _windows(first) == [(11, 20)]
     assert (first.harvest_state["skipped"], first.harvest_state["rolling_end"]) == ([[1, 10]], 20)
 
     # [1, 10] fills up, but it's never offered again; [21, 30], the window ending at N, waits for its threshold.
     state = dataclasses.replace(_after(state, first), outputs=_one_per_ls(list(range(1, 21)) + [30]))
-    second = harvest_plan.plan_harvests(state, policy, BY_LUMI)
+    second = harvest_plan.plan_harvests(state, policy, BY_FIRST_LS)
     assert second.batches == ()
     state = dataclasses.replace(_after(state, second), outputs=_one_per_ls(range(1, 31)))
-    assert _windows(harvest_plan.plan_harvests(state, policy, BY_LUMI)) == [(21, 30)]
+    assert _windows(harvest_plan.plan_harvests(state, policy, BY_FIRST_LS)) == [(21, 30)]
 
 
 def test_a_vetoed_rolling_window_ends_the_pass_and_comes_again():
@@ -216,10 +219,10 @@ def test_a_vetoed_rolling_window_ends_the_pass_and_comes_again():
     policy = HarvestPolicy(window_range=WindowRange(15), harvest_interval=HarvestInterval(min=10, max=20),
                            trigger_hook=veto_once)
     state = _state(_one_per_ls(range(1, 26)), harvest_state={"anchor": 1, "rolling_end": 10})
-    first = harvest_plan.plan_harvests(state, policy, BY_LUMI)
+    first = harvest_plan.plan_harvests(state, policy, BY_FIRST_LS)
     assert first.batches == () and first.harvest_state["rolling_end"] == 10
 
-    assert _windows(harvest_plan.plan_harvests(_after(state, first), policy, BY_LUMI)) == [(11, 25)]
+    assert _windows(harvest_plan.plan_harvests(_after(state, first), policy, BY_FIRST_LS)) == [(11, 25)]
 
 
 def test_a_full_tile_of_max_is_past_the_hooks_deadline():
@@ -300,11 +303,11 @@ def test_a_whole_run_window_takes_in_lumisections_that_came_below_the_first_pass
 def test_the_grid_reaches_down_for_lumisections_that_came_below_its_anchor():
     policy = _sized(4, 4, strict=True)
     state = _state(_one_per_ls(range(1250, 1254)), harvest_state={"anchor": 1250})
-    plan = harvest_plan.plan_harvests(state, policy, BY_LUMI)
+    plan = harvest_plan.plan_harvests(state, policy, BY_FIRST_LS)
     assert _windows(plan) == [(1250, 1253)]
 
     later = dataclasses.replace(_after(state, plan), outputs=_one_per_ls(range(1242, 1254)))
-    assert _windows(harvest_plan.plan_harvests(later, policy, BY_LUMI)) == [(1242, 1245), (1246, 1249)]
+    assert _windows(harvest_plan.plan_harvests(later, policy, BY_FIRST_LS)) == [(1242, 1245), (1246, 1249)]
 
 
 # --- the run's end ----------------------------------------------------------------------------------------------------
@@ -416,10 +419,12 @@ def test_the_last_lumisection_is_omss_else_the_highest_handed_out_else_the_newes
 # --- deduplication and retries ----------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("upload_policy, window", [(BY_RUN, (11, 20)), (BY_LUMI, (1, 10))], ids=["run", "lumi"])
+@pytest.mark.parametrize("upload_policy, window", [(BY_RUN, (11, 20)), (BY_FIRST_LS, (1, 10)), (BY_LAST_LS, (1, 10))],
+                         ids=["run", "first_ls", "last_ls"])
 def test_windows_with_the_same_files_are_harvested_once(upload_policy, window):
-    """A file holding LS 1-20 is all that two grid windows have. Under iov run the later window keeps it; under iov
-    lumi the earlier, whose since then covers both windows' LS."""
+    """A file holding LS 1-20 is all that two grid windows have. Under iov run the later window keeps it; under
+    first_harvested_ls the earlier, whose since then covers both windows' LS; under last_harvested_ls both are the IOV
+    of LS 20, and the earlier keeps it as well."""
     policy = _sized(10, 10, strict=True)
     plan = harvest_plan.plan_harvests(_state({_output(1, 20): frozenset(range(1, 21))}), policy, upload_policy)
     assert _windows(plan) == [window]
@@ -427,10 +432,10 @@ def test_windows_with_the_same_files_are_harvested_once(upload_policy, window):
 
 @pytest.mark.parametrize(
     "upload_policy, one_pass, after_the_second",
-    [(BY_RUN, [(11, 20)], []), (BY_LUMI, [(1, 10), (11, 20)], [(1, 10)])],
-    ids=["run", "lumi"],
+    [(BY_RUN, [(11, 20)], []), (BY_FIRST_LS, [(1, 10), (11, 20)], [(1, 10)])],
+    ids=["run", "first_ls"],
 )
-def test_a_window_whose_files_are_a_subset_is_harvested_only_under_iov_lumi(upload_policy, one_pass, after_the_second):
+def test_a_window_whose_files_are_a_subset_is_harvested_only_under_first_harvested_ls(upload_policy, one_pass, after_the_second):
     """One file holds LS 1-12, another 13-20: the second window holds the first one's file, and more. Its files are a
     subset of the second's whether both are in one pass or the second was harvested before."""
     outputs = {_output(1, 12): frozenset(range(1, 13)), _output(13, 20): frozenset(range(13, 21))}
@@ -462,7 +467,7 @@ def test_a_failed_harvest_is_planned_again_until_max_attempts_have_started_then_
 
     # Marked failed, it isn't planned again from the same files; the next window is.
     state = dataclasses.replace(_after(state, plan), outputs=_one_per_ls(range(1, 21)))
-    assert _windows(harvest_plan.plan_harvests(state, policy, BY_LUMI)) == [(11, 20)]
+    assert _windows(harvest_plan.plan_harvests(state, policy, BY_FIRST_LS)) == [(11, 20)]
 
 
 def test_a_batch_planned_again_without_a_harvest_starting_is_never_given_up():
@@ -537,12 +542,15 @@ def test_under_iov_run_only_the_newest_payload_is_uploaded():
     assert not harvest_plan.upload_allowed(state, superseded.job_dir, BY_RUN)
 
 
+@pytest.mark.parametrize("upload_policy", [BY_RUN, BY_LAST_LS], ids=["run", "last_ls"])
 @pytest.mark.parametrize("files, uploaded", [("abc", True), ("cd", True), ("a", False)],
                          ids=["more-lumisections", "as-many", "fewer"])
-def test_the_same_window_is_uploaded_again_unless_from_fewer_lumisections(files, uploaded):
+def test_the_same_window_is_uploaded_again_unless_from_fewer_lumisections(files, uploaded, upload_policy):
+    """Under last_harvested_ls too, at the same since: sinces only move forward, but they may stay where they are."""
     again = _record(1, 10, files, kind="run_end", sha256="other bytes", finished_at="1")
     state = _state(records=(_record(1, 10, "ab", uploaded=True), again))
-    assert [item.job_dir for item in harvest_plan.plan_uploads(state, BY_RUN)] == ([again.job_dir] if uploaded else [])
+    expected = [again.job_dir] if uploaded else []
+    assert [item.job_dir for item in harvest_plan.plan_uploads(state, upload_policy)] == expected
 
 
 def test_a_payload_with_the_same_bytes_as_the_last_upload_is_not_uploaded():
@@ -569,22 +577,22 @@ def test_payloads_are_walked_oldest_first_each_marked_one_the_next_ones_referenc
     assert not harvest_plan.upload_allowed(state, first.job_dir, BY_RUN)
 
 
-def test_under_iov_lumi_a_payload_is_compared_with_the_closest_iov_at_or_before_its_own():
+def test_under_first_harvested_ls_a_payload_is_compared_with_the_closest_iov_at_or_before_its_own():
     """[5, 8] at 50% is behind [1, 4], the IOV before it; [9, 12] whole isn't, and goes first; [5, 8] whole, once it
     comes, goes after it, as its reference is still [1, 4]'s: the order of IOVs is the walk's, not the uploads'."""
     first, half, third = _record(1, 4, "abcd", uploaded=True), _record(5, 8, "ef", threshold=50), _record(9, 12, "ijkl")
-    items = harvest_plan.plan_uploads(_state(records=(first, half, third)), BY_LUMI)
+    items = harvest_plan.plan_uploads(_state(records=(first, half, third)), BY_FIRST_LS)
     assert [(item.job_dir, item.since) for item in items] == [(third.job_dir, RUN << 32 | 9)]
 
     state = _uploaded(_state(records=(first, half, third)), items)
     whole = _record(5, 8, "efgh")
-    items = harvest_plan.plan_uploads(dataclasses.replace(state, records=state.records + (whole,)), BY_LUMI)
+    items = harvest_plan.plan_uploads(dataclasses.replace(state, records=state.records + (whole,)), BY_FIRST_LS)
     assert [(item.job_dir, item.since) for item in items] == [(whole.job_dir, RUN << 32 | 5)]
 
 
-def test_under_iov_lumi_the_payloads_to_upload_come_in_ascending_order_of_iov():
+def test_under_first_harvested_ls_the_payloads_to_upload_come_in_ascending_order_of_iov():
     later, earlier = _record(9, 12, "ijkl"), _record(1, 4, "abcd")
-    items = harvest_plan.plan_uploads(_state(records=(later, earlier)), BY_LUMI)
+    items = harvest_plan.plan_uploads(_state(records=(later, earlier)), BY_FIRST_LS)
     assert [item.since for item in items] == [RUN << 32 | 1, RUN << 32 | 9]
 
 
@@ -609,28 +617,62 @@ def test_an_older_payloads_retried_upload_after_a_newer_one_went_through_uploads
     assert harvest_plan.plan_uploads(state, BY_RUN) == []
 
 
-def test_under_iov_lumi_each_window_uploads_its_newest_payload_at_its_own_since():
+def test_under_first_harvested_ls_each_window_uploads_its_newest_payload_at_its_own_since():
     first, first_again, second = _record(1, 10, "ab", uploaded=True), _record(1, 10, "abc"), _record(11, 20, "def")
     unchanged, no_payload = _record(21, 30, "f", uploaded=True), _record(31, 40, "g", payload=False)
     state = _state(records=(second, first_again, first, unchanged, no_payload))
-    items = harvest_plan.plan_uploads(state, BY_LUMI)
+    items = harvest_plan.plan_uploads(state, BY_FIRST_LS)
 
     assert [(item.job_dir, item.since) for item in items] == [(first_again.job_dir, RUN << 32 | 1),
                                                               (second.job_dir, RUN << 32 | 11)]
-    assert harvest_plan.plan_uploads(_uploaded(state, items), BY_LUMI) == []
+    assert harvest_plan.plan_uploads(_uploaded(state, items), BY_FIRST_LS) == []
+
+
+def test_under_last_harvested_ls_a_payload_below_the_highest_uploaded_since_is_never_uploaded():
+    """A retried [1, 10] (LS 5) after [1, 20] (LS 15) went: under first_harvested_ls they'd share LS 1, and [1, 10],
+    with fewer LS, would be behind; under last_harvested_ls it has no IOV at or before its own to be behind."""
+    older, newer = _record(1, 10, "abcdefghij"), _record(1, 20, "abcdefghijklmnopqrst", uploaded=True)
+    state = _state(records=(older, newer))
+    assert harvest_plan.plan_uploads(state, BY_LAST_LS) == []
+    assert not harvest_plan.upload_allowed(state, older.job_dir, BY_LAST_LS)
+
+
+def test_under_last_harvested_ls_a_run_is_uploaded_every_interval_at_its_last_lumisection_minus_the_offset():
+    """The plan's example: LS 1-47 coming one at a time, min = max = 10, since_offset 5, and then the run's end."""
+    policy = HarvestPolicy(harvest_interval=HarvestInterval(min=10, max=10))
+    state, uploads = _state(), []
+    for newest, ended in [(newest, False) for newest in range(1, 48)] + [(47, True)]:
+        state = dataclasses.replace(state, outputs=_one_per_ls(range(1, newest + 1)), run_end={} if ended else None)
+        state = _after(state, harvest_plan.plan_harvests(state, policy, BY_LAST_LS))
+        items = harvest_plan.plan_uploads(state, BY_LAST_LS)
+        uploads += [(item.window.start, item.window.end, item.since - (RUN << 32)) for item in items]
+        state = _uploaded(state, items)
+    assert uploads == [(1, 10, 5), (1, 20, 15), (1, 30, 25), (1, 40, 35), (1, 47, 42)]
+
+
+def _since_record(window, held):
+    return HarvestRecord(WORKING_DIR / "harvestJob", {"window": list(window), "kind": "rolling",
+                                                      "lumisections": list(held)})
 
 
 @pytest.mark.parametrize(
-    "calibration, run, upload_policy, since",
+    "calibration, run, upload_policy, record, since",
     [
-        (CALIBRATION, RUN, BY_RUN, RUN),
-        (CALIBRATION, str(RUN), BY_RUN, str(RUN)),  # prepare_harvesting_job's default, as it has always been
-        ("BeamSpot", RUN, BY_RUN, None),
-        ("BeamSpot", str(RUN), BY_LUMI, RUN << 32 | 1246),
+        (CALIBRATION, RUN, BY_RUN, None, RUN),
+        (CALIBRATION, str(RUN), BY_RUN, None, str(RUN)),  # prepare_harvesting_job's default, as it has always been
+        ("BeamSpot", RUN, BY_RUN, None, None),
+        ("BeamSpot", str(RUN), BY_FIRST_LS, _since_record((1246, 1255), range(1246, 1256)), RUN << 32 | 1246),
+        (CALIBRATION, RUN, UploadPolicy(iov="first_harvested_ls", since_offset=5),
+         _since_record((1246, 1255), range(1246, 1256)), RUN << 32 | 1241),
+        # The last LS its files hold, one across the window's end included, not the window's end.
+        (CALIBRATION, RUN, BY_LAST_LS, _since_record((1246, 1255), range(1246, 1259)), RUN << 32 | 1253),
+        (CALIBRATION, RUN, BY_LAST_LS, _since_record((1246, 1255), ()), RUN << 32 | 1250),  # held unknown: its end
+        (CALIBRATION, RUN, BY_LAST_LS, _since_record((1, 4), range(1, 5)), RUN << 32 | 1),  # at least LS 1
     ],
 )
-def test_since_is_the_run_or_the_windows_first_lumisection(calibration, run, upload_policy, since):
-    assert harvest_plan.since_for(calibration, run, upload_policy, 1246) == since
+def test_since_is_the_run_or_an_lumisection_of_the_window_minus_the_offset(calibration, run, upload_policy, record,
+                                                                          since):
+    assert harvest_plan.since_for(calibration, run, upload_policy, record) == since
 
 
 # --- the policy -------------------------------------------------------------------------------------------------------
@@ -659,12 +701,12 @@ def test_a_harvest_block_is_read_with_its_hook_imported():
     harvest = {"window_range": {"last_ls": 4}, "harvest_interval": {"min": 4, "max": 4, "grid": True},
                "min_available_percent": [50, 100], "trigger_hook": "ngt_calibration_loop.harvest_hooks:only_at_run_end",
                "max_parallel": 2, "max_active_runs": 3}
-    policy = harvest_plan.policy_from_config(_config(harvest=harvest, upload={"iov": "lumi"}))
+    policy = harvest_plan.policy_from_config(_config(harvest=harvest, upload={"iov": "first_harvested_ls"}))
 
     assert policy == _sized(4, 4, strict=True, min_available_percent=(50, 100),
                             trigger_hook=harvest_hooks.only_at_run_end, max_parallel=2, max_active_runs=3)
     assert harvest_plan.policy_from_config(_config(harvest={"window_range": "from_run_start"})) == HarvestPolicy()
-    assert harvest_plan.upload_policy_from_config(_config(upload={"iov": "lumi"})) == BY_LUMI
+    assert harvest_plan.upload_policy_from_config(_config(upload={"iov": "first_harvested_ls"})) == BY_FIRST_LS
 
 
 @pytest.mark.parametrize(
@@ -720,7 +762,23 @@ def test_a_wrong_harvest_value_names_the_calibration_and_the_key(harvest, key):
         harvest_plan.policy_from_config(_config(harvest=harvest))
 
 
-@pytest.mark.parametrize("upload, key", [({"iov": "event"}, "iov"), ({"min_period_seconds": -5}, "min_period_seconds")])
+def test_an_upload_block_is_read():
+    upload = {"iov": "last_harvested_ls", "since_offset": 5}
+    assert harvest_plan.upload_policy_from_config(_config(upload=upload)) == BY_LAST_LS
+    assert harvest_plan.upload_policy_from_config(_config(upload={"since_offset": 0})) == UploadPolicy()
+
+
+@pytest.mark.parametrize(
+    "upload, key",
+    [
+        ({"iov": "event"}, "iov"),
+        ({"iov": "lumi"}, "iov"),  # first_harvested_ls now
+        ({"min_period_seconds": -5}, "min_period_seconds"),
+        ({"iov": "last_harvested_ls", "since_offset": -1}, "since_offset"),
+        ({"iov": "last_harvested_ls", "since_offset": 2.5}, "since_offset"),
+        ({"since_offset": 5}, "since_offset"),  # under iov run, the default
+    ],
+)
 def test_a_wrong_upload_value_names_the_calibration_and_the_key(upload, key):
     with pytest.raises(HarvestPolicyError, match=rf"^EcalPedestals: step_4_config\.upload\.{key} must be "):
         harvest_plan.upload_policy_from_config(_config(upload=upload))

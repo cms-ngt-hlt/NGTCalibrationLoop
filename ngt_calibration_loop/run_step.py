@@ -153,7 +153,7 @@ def _prepare_batch(ctx, record):
     """The batch's harvest, prepared in its job directory (_check_batch has made sure it's its own), with the since
     its calibration's upload policy gives it."""
     upload_policy = harvest_plan.upload_policy_from_config(ctx.calib_config)
-    since = harvest_plan.since_for(ctx.calibration_name, int(ctx.run_number), upload_policy, record.window.start)
+    since = harvest_plan.since_for(ctx.calibration_name, int(ctx.run_number), upload_policy, record)
     return step4.prepare_harvesting_job(ctx, {Path(path) for path in record.files}, since=since)
 
 
@@ -189,7 +189,7 @@ def upload_batch(calibration, run_number, job_dir):
     except BaseException as exc:  # Airflow's timeout is a BaseException
         harvest_plan.record_upload_failure(job_dir, exc)
         raise
-    since = harvest_plan.since_for(calibration, int(run_number), upload_policy, record.window.start)
+    since = harvest_plan.since_for(calibration, int(run_number), upload_policy, record)
     logging.info(f"[{calibration} run {run_number}] Step 4 uploaded {record.payload}, since {since}")
     return harvest_plan.write_uploaded(job_dir, since, record.sha256)
 

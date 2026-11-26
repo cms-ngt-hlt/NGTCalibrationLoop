@@ -31,10 +31,13 @@ are is the harvest_interval's: its min and max are counted in its unit, LS numbe
   3 output without its lineage yet), or step_4_config.timeoutSeconds after the run's start, when what's still in
   flight is given up.
 
-IOVs: under iov run a run is one IOV, under iov lumi each window start is one (since = run << 32 | start). A window
-that ends before one of its IOV whose payload was uploaded is never due: its payload would be behind that upload
-(plan_uploads), never to go. One harvested but not uploaded yet supersedes nothing: it may itself be behind its
-reference and never go, and then the earlier window's harvest is the one that does.
+IOVs (_iov), as upload.iov says: under run a run is one IOV. Under the LS ones, since = run << 32 | an LS, at least 1:
+under first_harvested_ls a window's first LS minus upload.since_offset, so each window start is an IOV; under
+last_harvested_ls the last LS its files hold (planned, from their lineage) minus since_offset, which with a file across
+its end is past the window's. A window that ends before one of its IOV whose payload was uploaded is never due: its
+payload would be behind that upload (plan_uploads), never to go. Under last_harvested_ls nor is one whose IOV is below
+the run's highest uploaded: sinces only move forward. One harvested but not uploaded yet supersedes nothing: it may
+itself be behind its reference and never go, and then the earlier window's harvest is the one that does.
 
 Thresholds (stage_of). A window's percent is the share of its LS available. It's due when that reaches an entry of
 min_available_percent above the highest it was harvested at (failed harvests don't count), and is then harvested once,
@@ -45,8 +48,9 @@ The hook (harvest_hooks) is asked about each due window, and only there; its vet
 Deduplication, per IOV. A due window the hook let through is dropped if its files are those of a harvest already
 planned or made (failed ones too: the same job directory); or if, within its IOV, they're a subset of a harvest's or a
 proper subset of another window's of the pass. Windows of a pass with the same files keep, under iov run, the later
-one; under iov lumi the earlier, whose since then covers the later's LS too. So under iov lumi, a window whose files
-are a subset of another window's is still harvested. The run-end window alone isn't dropped for the files of a batch
+one; under the LS IOVs the earlier, whose since then covers the later's LS too (under last_harvested_ls the same files
+are the same IOV anyway). So under the LS IOVs, a window whose files are a subset of another window's of another IOV
+is still harvested. The run-end window alone isn't dropped for the files of a batch
 of another window that failed for good: it harvests them once more, as its own. It's handled once it's planned, or
 once a finished harvest holds its files; held only by a batch still to be harvested, it waits for that one's outcome.
 
@@ -61,6 +65,8 @@ oldest first (window end, then LS). Each is marked for upload unless it's behind
 ending on an earlier LS. Its reference is the payload of the closest IOV at or before its own, among those marked so
 far and those uploaded (the latest uploaded there); the run's first has none. Of an IOV's marked payloads only the last
 goes: an earlier one would be replaced at once, at the same since. The same bytes (sha256) never go to an IOV twice.
+Under last_harvested_ls, one whose IOV is below the run's highest uploaded is skipped: there every retried window is
+one, and the conditions DB may refuse a since below its tag's last, or move it up, over the newer payload's LS.
 upload_allowed checks a payload again just before its upload. One whose upload failed MAX_UPLOAD_FAILURES times
 (run_step.upload_batch counts them in upload_failures.json) is given up: neither uploaded nor anyone's reference, so
 the best of the others goes instead.
@@ -94,7 +100,7 @@ from . import config, harvest_hooks, lineage
 
 # A window's kind.
 GRID, ROLLING, RUN_END = "grid", "rolling", "run_end"
-IOV_RUN, IOV_LUMI = "run", "lumi"
+IOV_RUN, IOV_FIRST_LS, IOV_LAST_LS = "run", "first_harvested_ls", "last_harvested_ls"
 # What a window covers (WindowRange).
 FROM_RUN_START, LAST_LS = "from_run_start", "last_ls"
 # What a harvest interval is counted in (HarvestInterval): LS numbers, or LS with data.
@@ -185,9 +191,11 @@ class HarvestPolicy:
 
 @dataclass(frozen=True)
 class UploadPolicy:
-    """step_4_config.upload, checked. min_period_seconds is for the upload DAG: at most one run per period."""
+    """step_4_config.upload, checked: see the module docstring's IOVs. min_period_seconds is for the upload DAG: at
+    most one run per period."""
 
     iov: str = IOV_RUN
+    since_offset: int = 0  # under the LS IOVs: how many LS before the window's first or last the since is
     min_period_seconds: int = 0
 
 
@@ -209,7 +217,11 @@ def policy_from_config(calib_config):
 def upload_policy_from_config(calib_config):
     """A calibration's upload policy, from its step_4_config.upload: the defaults where that says nothing."""
     block = _Block.of(calib_config, "upload", UploadPolicy)
-    return UploadPolicy(iov=block.choice("iov", (IOV_RUN, IOV_LUMI)),
+    iov = block.choice("iov", (IOV_RUN, IOV_FIRST_LS, IOV_LAST_LS))
+    since_offset = block.integer("since_offset", minimum=0)
+    if iov == IOV_RUN and since_offset:
+        raise block.wrong("since_offset", f'0 under iov "{IOV_RUN}", whose since is the run')
+    return UploadPolicy(iov=iov, since_offset=since_offset,
                         min_period_seconds=block.integer("min_period_seconds", minimum=0))
 
 
@@ -371,8 +383,14 @@ class HarvestRecord:
         the upload rule counts."""
         held = (self.result or {}).get("lumisections")
         if held is None:
-            held = self.batch.get("lumisections", ())
+            return self.planned_lumisections
         return frozenset(held)
+
+    @property
+    def planned_lumisections(self):
+        """The LS its files held when it was planned (the batch's): what its IOV is counted from, before and after its
+        harvest alike."""
+        return frozenset(self.batch.get("lumisections", ()))
 
     @property
     def attempts(self):
@@ -495,6 +513,7 @@ class HarvestCandidate:
     percent: int
     threshold: int  # the min_available_percent entry it reached
     previous: Tuple[HarvestRecord, ...] = ()  # the window's earlier records
+    planned_lumisections: FrozenSet[int] = frozenset()  # what its files hold, from their lineage
 
     @property
     def run_end(self):
@@ -519,6 +538,10 @@ class HarvestBatch:
     @property
     def run_end(self):
         return self.window.kind == RUN_END
+
+    @property
+    def planned_lumisections(self):
+        return self.lumisections
 
     def as_json(self, planned_at, planned_by=None):
         return {
@@ -835,13 +858,15 @@ def plan_harvests(state, policy, upload_policy, live=frozenset()):
     for record in state.records:
         previous.setdefault(_window_key(record.window), []).append(record)
     latest_end = _latest_ends(state.records, upload_policy)
+    lowest_due = _lowest_due_iov(state.records, upload_policy)
 
     progress = _Pass(state, policy)
     approved = []
     for window in candidate_windows(state, policy):
         if progress.passes_over(window):
             continue
-        if window.end < latest_end.get(_iov(window, upload_policy), window.end):  # not even put to the hook
+        iov = _iov_of(window, _held(state.outputs, window), upload_policy)
+        if window.end < latest_end.get(iov, window.end) or iov < lowest_due:  # not even put to the hook
             progress.note(window, _SUPERSEDED)
             continue
         outcome, candidate = _assess(state, policy, window, available, tuple(previous.get(_window_key(window), ())))
@@ -877,9 +902,10 @@ def _assess(state, policy, window, available, previous):
     if stage <= max((record.threshold for record in previous if not record.failed), default=0):
         return _HARVESTED, None
 
-    candidate = HarvestCandidate(window=window, files=_inputs(state.outputs, window),
-                                 lumisections_available=frozenset(lumisections),
-                                 percent=100 * len(lumisections) // window.length, threshold=stage, previous=previous)
+    files = _inputs(state.outputs, window)
+    candidate = HarvestCandidate(window=window, files=files, lumisections_available=frozenset(lumisections),
+                                 percent=100 * len(lumisections) // window.length, threshold=stage, previous=previous,
+                                 planned_lumisections=_files_lumisections(state.outputs, files))
     return _DUE, candidate
 
 
@@ -887,6 +913,15 @@ def _inputs(outputs, window):
     """The outputs holding one of the window's LS: one across its edge goes in whole."""
     return frozenset(path for path, lumisections in outputs.items()
                      if any(window.start <= ls <= window.end for ls in lumisections))
+
+
+def _files_lumisections(outputs, files):
+    return frozenset().union(*(outputs[path] for path in files))
+
+
+def _held(outputs, window):
+    """The LS a harvest of the window would hold: its inputs', past its edges too."""
+    return _files_lumisections(outputs, _inputs(outputs, window))
 
 
 class _Pass:
@@ -941,8 +976,7 @@ class _Pass:
         if candidate is None:
             return
         held = any(record.result is not None and candidate.files <= record.files
-                   and _iov(record.window, upload_policy) == _iov(candidate.window, upload_policy)
-                   for record in records)
+                   and _iov(record, upload_policy) == _iov(candidate, upload_policy) for record in records)
         given_up = any(record.failed and record.window.kind == RUN_END for record in records)
         self.run_end_planned = candidate in kept or held or given_up
 
@@ -991,7 +1025,7 @@ def _retry(state, record):
 
 def _batch(state, candidate):
     """A candidate's batch, in the job directory step4.prepare_harvesting_job will name after the same files."""
-    lumisections = frozenset().union(*(state.outputs[path] for path in candidate.files))
+    lumisections = candidate.planned_lumisections
     job_name = lineage.job_dir_name(HARVEST_JOB_PREFIX, state.run_number, candidate.files, lumisections)
     return HarvestBatch(
         calibration=state.calibration,
@@ -1010,9 +1044,17 @@ def _latest_ends(records, upload_policy):
     latest_end = {}
     for record in records:
         if record.uploaded is not None:
-            iov = _iov(record.window, upload_policy)
+            iov = _iov(record, upload_policy)
             latest_end[iov] = max(latest_end.get(iov, record.window.end), record.window.end)
     return latest_end
+
+
+def _lowest_due_iov(records, upload_policy):
+    """The lowest IOV a payload may still go to: under last_harvested_ls the run's highest uploaded, as sinces only
+    move forward there; else any (0)."""
+    if upload_policy.iov != IOV_LAST_LS:
+        return 0
+    return max((_iov(record, upload_policy) for record in records if record.uploaded is not None), default=0)
 
 
 def _deduplicate(candidates, records, upload_policy):
@@ -1022,10 +1064,10 @@ def _deduplicate(candidates, records, upload_policy):
                  and not _held_already(candidate, standing, upload_policy)]
 
     # Within the pass, the same files would make the same payload. Under iov run the later window keeps them, the
-    # furthest end; under iov lumi the earlier one, whose since then covers the later one's LS too.
+    # furthest end; under the LS IOVs the earlier one, whose since then covers the later one's LS too.
     keep = {}
     for candidate in sorted(survivors, key=lambda candidate: _order(candidate.window),
-                            reverse=upload_policy.iov == IOV_LUMI):
+                            reverse=upload_policy.iov != IOV_RUN):
         keep[candidate.files] = candidate
     # Latest first, so that a nest of whole-run windows finds the one holding the others at once.
     unique = sorted(keep.values(), key=lambda candidate: _order(candidate.window), reverse=True)
@@ -1047,18 +1089,27 @@ def _planned_already(candidate, records):
 
 def _held_already(candidate, records, upload_policy):
     """Whether a harvest of the candidate's IOV holds its files already, so that its payload would never be uploaded."""
-    iov = _iov(candidate.window, upload_policy)
-    return any(candidate.files <= record.files for record in records if _iov(record.window, upload_policy) == iov)
+    iov = _iov(candidate, upload_policy)
+    return any(candidate.files <= record.files for record in records if _iov(record, upload_policy) == iov)
 
 
-def _iov(window, upload_policy):
-    """The IOV a window's payload goes to, within its run, in order: under iov run the run's one, 0; under iov lumi
-    its first LS's."""
-    return window.start if upload_policy.iov == IOV_LUMI else 0
+def _iov(item, upload_policy):
+    """The IOV a candidate's, batch's or harvest record's payload goes to: see _iov_of."""
+    return _iov_of(item.window, item.planned_lumisections, upload_policy)
+
+
+def _iov_of(window, lumisections, upload_policy):
+    """The IOV the payload of a window whose files hold `lumisections` goes to, within its run, in order: under iov run
+    the run's one, 0; under the LS IOVs the LS of its since, the window's first LS or the last its files hold (its end,
+    without any) minus since_offset, at least 1."""
+    if upload_policy.iov == IOV_RUN:
+        return 0
+    first_or_last = window.start if upload_policy.iov == IOV_FIRST_LS else max(lumisections, default=window.end)
+    return max(1, first_or_last - upload_policy.since_offset)
 
 
 def _same_iov(candidate, other, upload_policy):
-    return _iov(candidate.window, upload_policy) == _iov(other.window, upload_policy)
+    return _iov(candidate, upload_policy) == _iov(other, upload_policy)
 
 
 def write_batches(state, plan, planned_by=None):
@@ -1078,11 +1129,12 @@ def write_batches(state, plan, planned_by=None):
 # --- uploads ----------------------------------------------------------------------------------------------------------
 
 
-def since_for(calibration, run_number, upload_policy, window_start=None):
+def since_for(calibration, run_number, upload_policy, item=None):
     """The since a payload is uploaded at: under iov run the run number, as it's given (None for BeamSpot, as the
-    original loops have it), under iov lumi run << 32 | the window's first LS."""
-    if upload_policy.iov == IOV_LUMI:
-        return int(run_number) << 32 | int(window_start)
+    original loops have it), under the LS IOVs run << 32 | its IOV's LS (_iov_of), of `item`, the batch or harvest
+    record whose payload it is."""
+    if upload_policy.iov != IOV_RUN:
+        return int(run_number) << 32 | _iov(item, upload_policy)
     return None if "BeamSpot" in calibration else run_number
 
 
@@ -1092,9 +1144,12 @@ def plan_uploads(state, upload_policy):
     payloads = [record for record in state.records if record.payload is not None]
     uploaded = [record for record in payloads if record.uploaded is not None]
     waiting = [record for record in payloads if record.uploaded is None and not record.upload_given_up]
+    lowest_due = _lowest_due_iov(uploaded, upload_policy)
 
     marked = []
     for record in sorted(waiting, key=lambda record: _upload_order(record, upload_policy)):
+        if _iov(record, upload_policy) < lowest_due:
+            continue
         reference = _reference(record, marked, uploaded, upload_policy)
         if reference is not None and _behind(record, reference):
             continue
@@ -1103,30 +1158,30 @@ def plan_uploads(state, upload_policy):
 
     last = {}  # by IOV, as walked
     for record in marked:
-        last[_iov(record.window, upload_policy)] = record
+        last[_iov(record, upload_policy)] = record
     return [UploadItem(run_number=state.run_number, job_dir=record.job_dir, window=record.window,
                        payload=record.payload, sha256=record.sha256,
-                       since=since_for(state.calibration, state.run_number, upload_policy, record.window.start))
+                       since=since_for(state.calibration, state.run_number, upload_policy, record))
             for record in last.values()]
 
 
 def _upload_order(record, upload_policy):
     """By IOV, and within one the oldest first: by window end, then LS, then harvest."""
-    return _iov(record.window, upload_policy), record.window.end, len(record.lumisections), record.finished_at
+    return _iov(record, upload_policy), record.window.end, len(record.lumisections), record.finished_at
 
 
 def _reference(record, marked, uploaded, upload_policy):
     """The closest IOV at or before the payload's own: its last marked payload, else its latest uploaded. None for
     the run's first."""
-    iov = _iov(record.window, upload_policy)
-    earlier = [other for other in marked + uploaded if _iov(other.window, upload_policy) <= iov]
+    iov = _iov(record, upload_policy)
+    earlier = [other for other in marked + uploaded if _iov(other, upload_policy) <= iov]
     if not earlier:
         return None
-    closest = max(_iov(other.window, upload_policy) for other in earlier)
-    marked_there = [other for other in marked if _iov(other.window, upload_policy) == closest]
+    closest = max(_iov(other, upload_policy) for other in earlier)
+    marked_there = [other for other in marked if _iov(other, upload_policy) == closest]
     if marked_there:
         return marked_there[-1]
-    uploaded_there = [other for other in uploaded if _iov(other.window, upload_policy) == closest]
+    uploaded_there = [other for other in uploaded if _iov(other, upload_policy) == closest]
     return max(uploaded_there, key=lambda other: (other.uploaded.get("uploaded_at") or "", other.window.end,
                                                   len(other.lumisections)))
 
@@ -1136,9 +1191,9 @@ def _behind(record, reference):
 
 
 def _same_bytes_uploaded(record, uploaded, upload_policy):
-    iov = _iov(record.window, upload_policy)
+    iov = _iov(record, upload_policy)
     return record.sha256 is not None and any(other.sha256 == record.sha256 for other in uploaded
-                                             if _iov(other.window, upload_policy) == iov)
+                                             if _iov(other, upload_policy) == iov)
 
 
 def upload_allowed(state, job_dir, upload_policy):

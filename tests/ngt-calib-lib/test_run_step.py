@@ -157,9 +157,17 @@ def test_a_planned_batch_is_harvested_in_its_job_directory_once(isolated_env, jo
     assert len(job_runner) == 1
 
 
-@pytest.mark.parametrize("iov, since", [("run", RUN), ("lumi", RUN << 32 | 51)])
-def test_a_batchs_metadata_has_the_since_of_its_calibrations_upload_policy(isolated_env, job_runner, iov, since):
-    _patch_step_4_config(isolated_env, upload={"iov": iov})
+@pytest.mark.parametrize(
+    "upload, since",
+    [
+        ({"iov": "run"}, RUN),
+        ({"iov": "first_harvested_ls"}, RUN << 32 | 51),
+        ({"iov": "last_harvested_ls", "since_offset": 1}, RUN << 32 | 51),  # LS 52, the last held, minus 1
+    ],
+)
+def test_a_batchs_metadata_and_upload_have_the_since_of_its_calibrations_upload_policy(isolated_env, job_runner,
+                                                                                         upload, since):
+    _patch_step_4_config(isolated_env, upload=upload)
     ctx = _seed_run()
     job_dir = _plan(ctx, 51, 52)
     _harvester_writes(job_dir)
@@ -167,6 +175,7 @@ def test_a_batchs_metadata_has_the_since_of_its_calibrations_upload_policy(isola
     run_step.harvest_batch(CALIBRATION, RUN, job_dir)
 
     assert json.loads((job_dir / "NGTCalibEcalPedestals.txt").read_text(encoding="utf-8"))["since"] == since
+    assert run_step.upload_batch(CALIBRATION, RUN, job_dir)["since"] == since
 
 
 def test_a_batch_whose_harvester_wrote_no_payload_has_a_result_without_one(isolated_env, job_runner):
