@@ -22,7 +22,7 @@ runs:
 calibration_config:
   SiStripBad:
     step_4_config:
-      harvest: {size: 4, trigger_interval: 4, trigger_interval_strict: true, min_available_percent: [100],
+      harvest: {window_range: {last_ls: 4}, trigger_interval: 4, trigger_interval_strict: true, min_available_percent: [100],
                 max_active_runs: 2}
       upload: {iov: lumi}
 

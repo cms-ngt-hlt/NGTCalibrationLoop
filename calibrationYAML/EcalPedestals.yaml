@@ -51,7 +51,7 @@ step_4_config:
 
   # Which windows are harvested, and which payloads uploaded (ngt_calibration_loop/harvest_plan.py): its defaults
   harvest:
-    size: null                       # LS per window; null: the whole run so far
+    window_range: from_run_start     # The whole run so far; {last_ls: N}: the N LS ending at each window's end
     trigger_interval: 1              # LS between window ends
     trigger_interval_strict: false   # true: windows on a fixed grid; false: rolling, the last ending at the newest LS
     min_available_percent: [1, 100]  # Each entry harvests a window again, once that % of its LS is available

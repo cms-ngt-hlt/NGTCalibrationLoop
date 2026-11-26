@@ -13,7 +13,8 @@ from pathlib import Path
 import pytest
 
 from ngt_calibration_loop import config, harvest_hooks, harvest_plan, lineage, run_step, step4
-from ngt_calibration_loop.harvest_plan import HarvestPolicy, HarvestPolicyError, HarvestRecord, RunState, UploadPolicy
+from ngt_calibration_loop.harvest_plan import (HarvestPolicy, HarvestPolicyError, HarvestRecord, RunState, UploadPolicy,
+                                               WindowRange)
 
 CALIBRATION = "EcalPedestals"
 RUN = 403634
@@ -32,6 +33,12 @@ def _one_per_ls(lumisections):
 
 def _state(outputs=None, **fields):
     return RunState(calibration=CALIBRATION, run_number=RUN, working_dir=WORKING_DIR, outputs=outputs or {}, **fields)
+
+
+def _sized(size, interval, strict=False, **fields):
+    """Windows of `size` LS, ending every `interval` LS: on a fixed grid if strict, else rolling."""
+    return HarvestPolicy(window_range=WindowRange(size), trigger_interval=interval, trigger_interval_strict=strict,
+                         **fields)
 
 
 def _windows(plan):
@@ -92,8 +99,8 @@ def _all_uploaded(state):
 
 
 def test_rolling_windows_end_at_the_newest_lumisection():
-    """The request's example: size = trigger_interval = 10, every LS there, and passes once N is 13, 27, 33, then 58."""
-    policy = HarvestPolicy(size=10, trigger_interval=10)
+    """The request's example: last_ls = trigger_interval = 10, every LS there, and passes once N is 13, 27, 33, 58."""
+    policy = _sized(10, 10)
     passes = [(13, [(4, 13)]), (27, [(18, 27)]), (33, []), (58, [(28, 37), (38, 47), (49, 58)])]
 
     state = _state()
@@ -106,7 +113,7 @@ def test_rolling_windows_end_at_the_newest_lumisection():
 
 @pytest.mark.parametrize("strict", [True, False], ids=["grid", "rolling"])
 def test_a_backlog_is_harvested_in_several_windows_at_once(strict):
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=strict)
+    policy = _sized(10, 10, strict=strict)
     plan = harvest_plan.plan_harvests(_state(_one_per_ls(range(1, 101))), policy, BY_RUN)
 
     assert _windows(plan) == [(start, start + 9) for start in range(1, 101, 10)]
@@ -114,7 +121,7 @@ def test_a_backlog_is_harvested_in_several_windows_at_once(strict):
 
 
 def test_the_grids_partial_tail_waits():
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True)
+    policy = _sized(10, 10, strict=True)
     plan = harvest_plan.plan_harvests(_state(_one_per_ls(range(1, 26))), policy, BY_RUN)
     assert _windows(plan) == [(1, 10), (11, 20)]
 
@@ -123,7 +130,7 @@ def test_the_grids_partial_tail_waits():
 def test_a_late_lumisection_fills_an_old_grid_window(upload_policy, harvested_again):
     """Under iov lumi the window is an IOV of its own, so it's harvested again at its next threshold; under iov run
     its payload would be behind the later window's upload, never to go."""
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True, min_available_percent=(50, 100))
+    policy = _sized(10, 10, strict=True, min_available_percent=(50, 100))
     state = _state(_one_per_ls(set(range(1, 21)) - {5}))
     first = harvest_plan.plan_harvests(state, policy, upload_policy)
     assert [(batch.window.start, batch.threshold) for batch in first.batches] == [(1, 50), (11, 100)]
@@ -135,7 +142,7 @@ def test_a_late_lumisection_fills_an_old_grid_window(upload_policy, harvested_ag
 
 
 def test_each_threshold_harvests_a_window_again_once():
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True, min_available_percent=(50, 100))
+    policy = _sized(10, 10, strict=True, min_available_percent=(50, 100))
     passes = [(range(7, 11), []), (range(6, 11), [50]), (range(2, 11), []), (range(1, 11), [100]), (range(1, 11), [])]
 
     state = _state(handed_out={f"/eos/raw/ls{ls}.root": frozenset({ls}) for ls in range(1, 11)})
@@ -147,7 +154,7 @@ def test_each_threshold_harvests_a_window_again_once():
 
 
 def test_a_rolling_tile_below_its_first_threshold_is_skipped_for_good_but_the_last_window_waits():
-    policy = HarvestPolicy(size=10, trigger_interval=10, min_available_percent=(50, 100))
+    policy = _sized(10, 10, min_available_percent=(50, 100))
     state = _state(_one_per_ls([1, 2] + list(range(11, 21)) + [30]))  # [1, 10] has 20%, [11, 20] all, [21, 30] 10%
     first = harvest_plan.plan_harvests(state, policy, BY_LUMI)
     assert _windows(first) == [(11, 20)]
@@ -171,7 +178,7 @@ def test_a_vetoed_rolling_window_ends_the_pass_and_comes_again():
             return False
         return True
 
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_hook=veto_once)
+    policy = _sized(10, 10, trigger_hook=veto_once)
     state = _state(_one_per_ls(range(1, 31)))
     first = harvest_plan.plan_harvests(state, policy, BY_LUMI)
     assert _windows(first) == [(1, 10)]  # [21, 30] waits behind [11, 20]
@@ -188,8 +195,7 @@ def test_the_hook_is_not_asked_about_a_window_whose_payload_could_never_be_uploa
         asked.append((candidate.window.start, candidate.window.end, candidate.threshold))
         return True
 
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True, min_available_percent=(50, 100),
-                           trigger_hook=recording)
+    policy = _sized(10, 10, strict=True, min_available_percent=(50, 100), trigger_hook=recording)
     state = _state(_one_per_ls(set(range(1, 21)) - {5}))
     first = harvest_plan.plan_harvests(state, policy, BY_RUN)
     assert asked == [(1, 10, 50), (11, 20, 100)]
@@ -203,7 +209,7 @@ def test_the_hook_is_not_asked_about_a_window_whose_payload_could_never_be_uploa
 def test_a_later_window_harvested_but_not_uploaded_supersedes_nothing():
     """A partial payload may never go: [11, 20] at 50% and [21, 30] at 50% are both behind [1, 10]'s upload, with
     fewer LS. Were [11, 20] at 100% passed over for [21, 30], nothing would be uploaded after [1, 10]."""
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True, min_available_percent=(50, 100))
+    policy = _sized(10, 10, strict=True, min_available_percent=(50, 100))
     uploaded = _record(1, 10, "abcdefghij", uploaded=True)
     halves = (_record(11, 20, "klmno", threshold=50), _record(21, 30, "pqrst", threshold=50))
     state = _state(_one_per_ls(range(1, 26)), records=(uploaded,) + halves)
@@ -214,7 +220,7 @@ def test_a_later_window_harvested_but_not_uploaded_supersedes_nothing():
 
 
 def test_the_anchor_is_the_lowest_lumisection_handed_out_and_stays_put():
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True)
+    policy = _sized(10, 10, strict=True)
     handed_out = {f"/eos/raw/ls{ls}.root": frozenset({ls}) for ls in range(1246, 1260)}
     state = _state(handed_out=handed_out)
     assert "anchor" not in harvest_plan.plan_harvests(state, policy, BY_RUN).harvest_state  # nothing to plan with yet
@@ -229,7 +235,7 @@ def test_the_anchor_is_the_lowest_lumisection_handed_out_and_stays_put():
 
 
 def test_a_whole_run_window_takes_in_lumisections_that_came_below_the_first_pass():
-    """The default, size null: LS 1250 came first, then 1246-1251. The whole run is from 1246 on, frozen anchor or not."""
+    """from_run_start, the default: LS 1250 came first, then 1246-1251. The whole run is from 1246 on, anchor or not."""
     first = _state(_one_per_ls([1250]), handed_out={"/eos/raw/ls1250.root": frozenset({1250})})
     plan = harvest_plan.plan_harvests(first, HarvestPolicy(), BY_RUN)
     assert _windows(plan) == [(1250, 1250)] and plan.harvest_state["anchor"] == 1250
@@ -240,7 +246,7 @@ def test_a_whole_run_window_takes_in_lumisections_that_came_below_the_first_pass
 
 
 def test_the_grid_reaches_down_for_lumisections_that_came_below_its_anchor():
-    policy = HarvestPolicy(size=4, trigger_interval=4, trigger_interval_strict=True)
+    policy = _sized(4, 4, strict=True)
     state = _state(_one_per_ls(range(1250, 1254)), harvest_state={"anchor": 1250})
     plan = harvest_plan.plan_harvests(state, policy, BY_LUMI)
     assert _windows(plan) == [(1250, 1253)]
@@ -253,7 +259,7 @@ def test_the_grid_reaches_down_for_lumisections_that_came_below_its_anchor():
 
 
 def test_the_run_end_window_bypasses_the_interval_once_the_run_is_final():
-    policy = HarvestPolicy(size=10, trigger_interval=10)
+    policy = _sized(10, 10)
     state = _state(_one_per_ls(range(1, 26)), harvest_state={"anchor": 1, "rolling_end": 20},
                    run_end={"last_ls_oms": 25})
     plan = harvest_plan.plan_harvests(state, policy, BY_RUN)
@@ -267,7 +273,7 @@ def test_the_run_end_window_bypasses_the_interval_once_the_run_is_final():
 
 def test_a_run_end_window_below_its_first_threshold_is_given_up():
     """The run is final: nothing more arrives, so it would never reach it. The run's end counts as handled."""
-    policy = HarvestPolicy(size=10, trigger_interval=10, min_available_percent=(50, 100))
+    policy = _sized(10, 10, min_available_percent=(50, 100))
     state = _state(_one_per_ls([*range(1, 15), 21, 22]), harvest_state={"rolling_end": 20}, run_end={})
     plan = harvest_plan.plan_harvests(state, policy, BY_RUN)
 
@@ -279,7 +285,7 @@ def test_a_run_end_window_below_its_first_threshold_is_given_up():
 def test_the_run_end_window_ends_at_the_last_lumisection_with_data_not_omss():
     """OMS ended the run at LS 40, but this calibration's files stop at 29: a window ending at 40 would hold nothing,
     and LS 21-29, past the grid's last window, would never be harvested."""
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True)
+    policy = _sized(10, 10, strict=True)
     state = _state(_one_per_ls(range(1, 30)), run_end={"last_ls_oms": 40})
     plan = harvest_plan.plan_harvests(state, policy, BY_RUN)
     assert [(batch.window.start, batch.window.end) for batch in plan.batches if batch.run_end] == [(20, 29)]
@@ -288,7 +294,7 @@ def test_the_run_end_window_ends_at_the_last_lumisection_with_data_not_omss():
 def test_the_run_end_window_waits_for_a_pending_batch_of_its_files_and_takes_them_over_if_it_fails():
     """[1, 4] is still to be harvested when the run turns final, so the run-end window, with the same files, isn't
     planned then, and isn't handled either: once [1, 4] fails for good, it harvests them once more, as its own."""
-    policy = HarvestPolicy(size=4, trigger_interval=4, trigger_interval_strict=True)
+    policy = _sized(4, 4, strict=True)
     state = _state(_one_per_ls(range(1, 5)))
     state = _after(state, harvest_plan.plan_harvests(state, policy, BY_RUN), result=lambda batch: None)
     (pending,) = state.records
@@ -322,11 +328,11 @@ def test_a_run_whose_files_in_flight_never_come_is_final_once_it_timed_out():
 
 def test_a_vetoed_run_end_window_comes_again_and_is_planned_once():
     state = _state(_one_per_ls(range(1, 26)), harvest_state={"rolling_end": 20}, run_end={"last_ls_oms": 25})
-    vetoing = HarvestPolicy(size=10, trigger_interval=10, trigger_hook=lambda candidate, state, policy: False)
+    vetoing = _sized(10, 10, trigger_hook=lambda candidate, state, policy: False)
     first = harvest_plan.plan_harvests(state, vetoing, BY_RUN)
     assert first.batches == () and first.harvest_state["run_end_planned"] is False
 
-    policy = HarvestPolicy(size=10, trigger_interval=10)
+    policy = _sized(10, 10)
     state = _after(state, first)
     second = harvest_plan.plan_harvests(state, policy, BY_RUN)
     assert _windows(second) == [(16, 25)]
@@ -362,7 +368,7 @@ def test_the_last_lumisection_is_omss_else_the_highest_handed_out_else_the_newes
 def test_windows_with_the_same_files_are_harvested_once(upload_policy, window):
     """A file holding LS 1-20 is all that two grid windows have. Under iov run the later window keeps it; under iov
     lumi the earlier, whose since then covers both windows' LS."""
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True)
+    policy = _sized(10, 10, strict=True)
     plan = harvest_plan.plan_harvests(_state({_output(1, 20): frozenset(range(1, 21))}), policy, upload_policy)
     assert _windows(plan) == [window]
 
@@ -376,7 +382,7 @@ def test_a_window_whose_files_are_a_subset_is_harvested_only_under_iov_lumi(uplo
     """One file holds LS 1-12, another 13-20: the second window holds the first one's file, and more. Its files are a
     subset of the second's whether both are in one pass or the second was harvested before."""
     outputs = {_output(1, 12): frozenset(range(1, 13)), _output(13, 20): frozenset(range(13, 21))}
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True)
+    policy = _sized(10, 10, strict=True)
     assert _windows(harvest_plan.plan_harvests(_state(outputs), policy, upload_policy)) == one_pass
 
     batch = {"window": [11, 20], "kind": "grid", "files": sorted(outputs), "threshold": 100}
@@ -385,7 +391,7 @@ def test_a_window_whose_files_are_a_subset_is_harvested_only_under_iov_lumi(uplo
 
 
 def test_a_failed_harvest_is_planned_again_until_max_attempts_have_started_then_given_up():
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True)
+    policy = _sized(10, 10, strict=True)
     state = _state(_one_per_ls(range(1, 11)))
     plan = harvest_plan.plan_harvests(state, policy, BY_RUN)
     (job_dir,) = [batch.job_dir for batch in plan.batches]
@@ -409,7 +415,7 @@ def test_a_failed_harvest_is_planned_again_until_max_attempts_have_started_then_
 
 def test_a_batch_planned_again_without_a_harvest_starting_is_never_given_up():
     """A plan task retried, or a DAG run over before its harvests started: no harvest ran, so none counts."""
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True)
+    policy = _sized(10, 10, strict=True)
     state = _state(_one_per_ls(range(1, 11)))
     plan = harvest_plan.plan_harvests(state, policy, BY_RUN)
     for _ in range(harvest_plan.MAX_ATTEMPTS + 2):
@@ -421,7 +427,7 @@ def test_a_batch_planned_again_without_a_harvest_starting_is_never_given_up():
 def test_a_batch_of_a_pass_still_going_is_in_flight_and_left_alone():
     """With harvest.max_active_runs above 1, another harvest DAG run may still be harvesting a batch: it's neither
     planned again nor charged for it until that run is over."""
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True)
+    policy = _sized(10, 10, strict=True)
     state = _state(_one_per_ls(range(1, 11)))
     plan = harvest_plan.plan_harvests(state, policy, BY_RUN)
     (batch,) = plan.batches
@@ -435,7 +441,7 @@ def test_a_batch_of_a_pass_still_going_is_in_flight_and_left_alone():
 
 def test_a_later_window_without_a_payload_does_not_supersede_an_earlier_ones_harvest():
     """Under iov run, [11, 20] harvested without a payload uploads nothing: [1, 10] filling up is still worth one."""
-    policy = HarvestPolicy(size=10, trigger_interval=10, trigger_interval_strict=True, min_available_percent=(50, 100))
+    policy = _sized(10, 10, strict=True, min_available_percent=(50, 100))
     state = _state(_one_per_ls(set(range(1, 21)) - {5}))
     first = harvest_plan.plan_harvests(state, policy, BY_RUN)
     state = _after(state, first, result=lambda batch: _result(batch, payload=batch.window.start == 1))
@@ -598,22 +604,25 @@ def test_without_harvest_or_upload_blocks_the_policies_are_the_defaults():
 
 
 def test_a_harvest_block_is_read_with_its_hook_imported():
-    harvest = {"size": 4, "trigger_interval": 4, "trigger_interval_strict": True, "min_available_percent": [50, 100],
-               "trigger_hook": "ngt_calibration_loop.harvest_hooks:only_at_run_end", "max_parallel": 2,
-               "max_active_runs": 3}
+    harvest = {"window_range": {"last_ls": 4}, "trigger_interval": 4, "trigger_interval_strict": True,
+               "min_available_percent": [50, 100], "trigger_hook": "ngt_calibration_loop.harvest_hooks:only_at_run_end",
+               "max_parallel": 2, "max_active_runs": 3}
     policy = harvest_plan.policy_from_config(_config(harvest=harvest, upload={"iov": "lumi"}))
 
-    assert policy == HarvestPolicy(size=4, trigger_interval=4, trigger_interval_strict=True,
-                                   min_available_percent=(50, 100), trigger_hook=harvest_hooks.only_at_run_end,
-                                   max_parallel=2, max_active_runs=3)
+    assert policy == _sized(4, 4, strict=True, min_available_percent=(50, 100),
+                            trigger_hook=harvest_hooks.only_at_run_end, max_parallel=2, max_active_runs=3)
+    assert harvest_plan.policy_from_config(_config(harvest={"window_range": "from_run_start"})) == HarvestPolicy()
     assert harvest_plan.upload_policy_from_config(_config(upload={"iov": "lumi"})) == BY_LUMI
 
 
 @pytest.mark.parametrize(
     "harvest, key",
     [
-        ({"size": 0}, "size"),
-        ({"size": "10"}, "size"),
+        ({"window_range": None}, "window_range"),
+        ({"window_range": "whole_run"}, "window_range"),
+        ({"window_range": {"last_ls": 0}}, "window_range"),
+        ({"window_range": {"last_ls": "10"}}, "window_range"),
+        ({"window_range": {"last_ls": 4, "from_run_start": True}}, "window_range"),
         ({"trigger_interval": 0}, "trigger_interval"),
         ({"trigger_interval": 2.5}, "trigger_interval"),
         ({"trigger_interval_strict": "yes"}, "trigger_interval_strict"),

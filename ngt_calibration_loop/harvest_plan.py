@@ -7,8 +7,9 @@ The policy is a calibration's step_4_config.harvest and step_4_config.upload blo
 upload_policy_from_config). Their defaults keep today's behaviour: the whole run so far, each time its newest LS moves
 on or it becomes complete, never the same files twice, and once more at the run's end if that adds anything.
 
-Windows (candidate_windows). A harvest covers a window of `size` LS, or with `size: null` the whole run so far, from
-the lowest LS known (handed out or available), which a late file can still lower. The windows' ends are laid from the
+Windows (candidate_windows). A harvest covers a window as window_range says: from_run_start, the whole run so far, from
+the lowest LS known (handed out or available), which a late file can still lower; or {last_ls: S}, the S LS ending at
+the window's end, a window of a size. The windows' ends are laid from the
 anchor L0, the lowest LS the run handed out (before any, the lowest available), frozen the first time the planner
 plans with data, so that the windows stay put; a window of a size never starts before L0, unless it lies below it. N
 is the newest LS available, I the trigger_interval.
@@ -91,6 +92,8 @@ from . import config, harvest_hooks, lineage
 # A window's kind.
 GRID, ROLLING, RUN_END = "grid", "rolling", "run_end"
 IOV_RUN, IOV_LUMI = "run", "lumi"
+# What a window covers (WindowRange).
+FROM_RUN_START, LAST_LS = "from_run_start", "last_ls"
 # How many harvests of a batch may start, in all, before it's marked failed: two harvest DAG runs' worth of a task's
 # tries (LAUNCH_RETRY_KWARGS), so that a transient failure has its Airflow retries and one more DAG run.
 MAX_ATTEMPTS = 8
@@ -131,10 +134,22 @@ class HarvestPolicyError(ValueError):
 
 
 @dataclass(frozen=True)
+class WindowRange:
+    """step_4_config.harvest.window_range, what a window covers up to its end: "from_run_start", the whole run so far
+    (last_ls None), or {last_ls: S}, its last S LS."""
+
+    last_ls: Optional[int] = None
+
+    @property
+    def kind(self):
+        return FROM_RUN_START if self.last_ls is None else LAST_LS
+
+
+@dataclass(frozen=True)
 class HarvestPolicy:
     """step_4_config.harvest, checked: see the module docstring. trigger_hook is the hook itself, imported."""
 
-    size: Optional[int] = None  # LS per window; None: the whole run so far
+    window_range: WindowRange = WindowRange()  # from_run_start
     trigger_interval: int = 1
     trigger_interval_strict: bool = False
     min_available_percent: Tuple[int, ...] = (1, 100)
@@ -143,6 +158,11 @@ class HarvestPolicy:
     max_parallel: int = 4  # harvests at once, across the calibration's harvest DAG runs
     max_active_runs: int = 1  # harvest DAG runs at once: above 1, one plans while another still harvests
     min_period_seconds: int = 0  # Airflow 3.4: at most one harvest DAG run per period
+
+    @property
+    def size(self):
+        """A window's length in LS, or None for the whole run so far."""
+        return self.window_range.last_ls
 
 
 @dataclass(frozen=True)
@@ -157,7 +177,7 @@ def policy_from_config(calib_config):
     """A calibration's harvest policy, from its step_4_config.harvest: the defaults where that says nothing."""
     block = _Block(calib_config, "harvest", HarvestPolicy)
     return HarvestPolicy(
-        size=block.integer("size", minimum=1, optional=True),
+        window_range=block.window_range("window_range"),
         trigger_interval=block.integer("trigger_interval", minimum=1),
         trigger_interval_strict=block.flag("trigger_interval_strict"),
         min_available_percent=block.percentages("min_available_percent"),
@@ -217,6 +237,17 @@ class _Block:
         if not _ascending_percentages(value):
             raise self._wrong(key, "a non-empty list of integers from 1 to 100, in strictly ascending order")
         return tuple(value)
+
+    def window_range(self, key):
+        """Either "from_run_start", or {last_ls: S} with S an integer >= 1."""
+        value = self.values[key]
+        if isinstance(value, WindowRange):  # the default
+            return value
+        if value == FROM_RUN_START:
+            return WindowRange()
+        if isinstance(value, dict) and set(value) == {LAST_LS} and _is_int(value[LAST_LS]) and value[LAST_LS] >= 1:
+            return WindowRange(last_ls=value[LAST_LS])
+        raise self._wrong(key, f'"{FROM_RUN_START}", or {{{LAST_LS}: S}} with S an integer >= 1')
 
     def choice(self, key, allowed):
         value = self.values[key]
@@ -694,8 +725,8 @@ def candidate_windows(state, policy):
 
 
 def _window(state, policy, end, kind):
-    """The window ending at `end`: without a size, the whole run so far, from the lowest LS known, which a late file
-    can still lower; with one, `size` LS long, never starting before the anchor, or, below it, before LS 1."""
+    """The window ending at `end`: from_run_start, the whole run so far, from the lowest LS known, which a late file
+    can still lower; last_ls, that many LS long, never starting before the anchor, or, below it, before LS 1."""
     if policy.size is None:
         return Window(min(state.lowest_known, end), end, kind)
     floor = state.anchor if end >= state.anchor else 1
