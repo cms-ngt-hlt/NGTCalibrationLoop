@@ -88,8 +88,23 @@ step_4_config:                        # R
   final_db_name: "NGTCalibMyCal.db"                # R: the payload that is uploaded
   timeoutSeconds: 28800               # optional, default 8 h: how long after a run's start a run that has ended stops
                                       # waiting for files still in flight
-  harvest: {}                         # optional: which windows of lumisections are harvested, see below
-  upload: {}                          # optional: which payloads are uploaded, see below
+  harvest:                            # optional, and each key in it: which windows of lumisections are harvested
+    window_range: from_run_start      # default: the whole run so far; {last_ls: N}: the window's last N LS
+    harvest_interval:                 # where each window ends, past the last one's end
+      unit: ls                        # default ls: LS numbers; processed_ls: LS with data only
+      min: 1                          # default 1: no window ends fewer units on; a rest below it waits
+      max: null                       # default null: one window, to the newest LS; N: a backlog cut into tiles of N
+      grid: false                     # default false, rolling; true: windows end on a fixed grid, every min LS
+    min_available_percent: [1, 100]   # default: harvest a window once 1% of its LS have data, again once all have
+    run_end_window: true              # default true: once the run is over, one more window, to its last LS with data
+    trigger_hook: null                # default null: a "module:function" that can hold a window back
+    max_parallel: 4                   # default 4: harvests at once
+    max_active_runs: 1                # default 1: harvest DAG runs at once
+    min_period_seconds: 0             # default 0, no limit: at most one harvest DAG run per period (Airflow 3.4)
+  upload:                             # optional, and each key in it: which payloads are uploaded, at which since
+    iov: run                          # default run; first_harvested_ls or last_harvested_ls: an LS since
+    since_offset: 0                   # default 0: under an LS since, that many LS before the LS it's counted from
+    min_period_seconds: 0             # default 0, no limit: at most one upload DAG run per period (Airflow 3.4)
 ```
 
 **Values that must agree.** Some values are written in more than one place. Nothing checks them: a mismatch shows only
@@ -110,14 +125,74 @@ Whether Step 2 also runs the producer that `ALCA:` names differs: `BeamSpot` and
 - Step 3 runs `-n -1 --nThreads 8 --nStreams 8 --datatier ALCARECO --eventcontent ALCARECO`.
 - Step 2 takes one input file per job.
 
-**`harvest` and `upload`** leave Step 4's behaviour at its defaults: harvest the whole run so far, again as more
-statistics arrive, never the same files twice, uploading at the run's IOV. Every key, with its default, is in the
-shipped files, and the rules behind them are the docstring of
-[`harvest_plan.py`](ngt_calibration_loop/harvest_plan.py); a calibration-specific veto is a function in
-[`harvest_hooks.py`](ngt_calibration_loop/harvest_hooks.py), named as `trigger_hook: "module:function"`. A wrong key
-or value names itself in the error. The two give-up timers, `maxLatchTimeHours` and `step_4_config.timeoutSeconds`, are
-absent from the production YAMLs ([the library](README.md#the-ngt_calibration_loop-library)), and the offline demo
-shortens them ([Resetting the simulator's state](README.md#resetting-the-simulators-state-and-the-give-up-timers)).
+**`harvest`: which windows are harvested.** Step 4 doesn't harvest file by file. The harvest DAG runs after each
+file's Steps 2 and 3, at the run's end, and every 30 minutes to retry what failed. It plans from what's in the run's
+directory: which *windows*, ranges of LS, are due. A harvest takes every Step 3 output that holds one of the window's
+LS. A file across the window's edge goes in whole, since a file is never split. The full rules are the docstring of
+[`harvest_plan.py`](ngt_calibration_loop/harvest_plan.py).
+- **`window_range`: what a window covers, up to its end.** `from_run_start`: from the run's lowest LS, so each harvest
+  is the whole run so far. `{last_ls: N}`: the window's last N LS, so each harvest is a slice of the run.
+- **`harvest_interval`: where windows end.**
+  - **What it counts in:** `unit: ls` counts LS numbers, gaps included. `processed_ls` counts only the LS that have
+    data. A file of several LS moves the count on by all of them.
+  - **Rolling, the default:** past the end of the last window made, the LS up to the newest are cut into full tiles of
+    `max`. What's left then makes one more window, ending at the newest LS, if it's at least `min`; less waits for more
+    data. With `max: null`, there are no tiles: one window, ending at the newest LS, once `min` LS have come. So
+    `min: 10, max: 10` harvests every 10 LS, and a backlog of 25 makes two harvests while its last 5 wait.
+  - **`grid: true`:** windows end at fixed points, every `min` LS from the run's first, whenever the data arrives. A
+    late LS can still fill an old one, which is then harvested again. It counts in `ls`, with `max` null or equal to
+    `min`.
+- **`min_available_percent`: the thresholds.** A window is harvested once that share of its LS has data, and again at
+  each higher entry it reaches. In rolling mode, a full tile below its first threshold is skipped for good, while the
+  newest window below it waits for more data. A harvest of exactly the files of an earlier one is never planned.
+- **`run_end_window`:** once the run is over, one more window, ending at the last LS with data, whatever the interval:
+  that's where a rest below `min` is harvested. A run is over once `runEnd.log` is written and nothing is in flight, or
+  `timeoutSeconds` after its start.
+- **`trigger_hook`:** a function `(candidate, state, policy) -> bool` that is asked about each window the rules say is
+  due. False holds the window back until the next pass. A full tile of `max` isn't asked, because `max` is the
+  deadline: with `min: 10, max: 30`, a hook can hold the harvest back from 10 LS until 30. The shipped hooks are in
+  [`harvest_hooks.py`](ngt_calibration_loop/harvest_hooks.py); `only_at_run_end` harvests nothing but the run-end
+  window.
+- **`max_parallel`, `max_active_runs`, `min_period_seconds`: how the harvest DAG runs.**
+  - `max_parallel`: harvests at once.
+  - `max_active_runs`: harvest DAG runs at once. Above 1, one plans new windows while another still harvests.
+  - `min_period_seconds`: a rate limit. It replaces the DAG's 30-minute timer, so a failed harvest is then retried
+    only by the next event.
+
+**`upload`: which payloads go, and at which since.** The upload DAG runs after each harvest, and every 30 minutes to
+retry what failed.
+
+| `iov` | since | For |
+| --- | --- | --- |
+| `run` | the run number, none for a name with `BeamSpot` | one IOV per run, each better payload replacing the last |
+| `first_harvested_ls` | `run << 32` \| (the window's first LS − `since_offset`) | slices of the run (`last_ls`), one IOV each |
+| `last_harvested_ls` | `run << 32` \| (the last LS the harvest's files hold − `since_offset`) | the whole run so far, each harvest at its own since |
+
+- **The LS of a since is at least 1.** Under `last_harvested_ls`, a file across the window's end counts with its last
+  LS.
+- **`since_offset` must be 0 under `run`.**
+- **Which payload goes:** within a run, payloads are walked in ascending order of since. One with fewer LS, or ending
+  on an earlier LS, than the one before it is skipped. The same bytes never go twice to one since. One whose upload
+  fails 10 times is given up, and the best of the others goes.
+- **Under `last_harvested_ls`, sinces only move forward:** a payload below the run's highest uploaded since is never
+  uploaded. The conditions database may refuse such a since, or move it up past the newer one. One at the same since,
+  with more LS, still replaces it.
+
+**What the shipped files use.** BeamSpot keeps the defaults: the whole run each time the newest LS moves on, at the
+run's IOV, as its harvester writes its own IOVs by lumi. EcalPedestals and SiStripBad harvest the whole run every 10
+LS and upload it at the last LS harvested minus 5. That's `harvest_interval: {min: 10, max: 10}` and
+`upload: {iov: last_harvested_ls, since_offset: 5}`.
+
+*Example:* files of 10 LS from LS 51 on (`scenario-player/scenarios/harvest_ls_iov.yaml`) are uploaded as 51-60 at
+LS 55, 51-70 at 65, 51-80 at 75, 51-90 at 85, and, once the run ends at 97, 51-97 at 92. A run of fewer than 10 LS
+gets one harvest, at its end.
+
+How often, and from which LS, is a physics choice for each calibration's owners. A wrong key or value names itself in
+the error.
+
+**The two give-up timers**, `maxLatchTimeHours` and `step_4_config.timeoutSeconds`, are absent from the production
+YAMLs ([the library](README.md#the-ngt_calibration_loop-library)), and the offline demo shortens them ([Resetting the
+simulator's state](README.md#resetting-the-simulators-state-and-the-give-up-timers)).
 
 ## 3. What all calibrations share
 
