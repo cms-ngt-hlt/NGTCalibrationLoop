@@ -23,6 +23,7 @@ calibration_config:
   EcalPedestals:
     step_4_config:
       harvest: {window_range: {last_ls: 4}, harvest_interval: {min: 4, max: 4}, min_available_percent: [50, 100]}
+      upload: {iov: run, since_offset: 0}
 
 # One IOV per run: the last upload is the newest window's, complete, and none repeats an earlier one.
 expect:

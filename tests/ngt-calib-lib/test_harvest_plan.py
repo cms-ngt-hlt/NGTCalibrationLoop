@@ -682,13 +682,24 @@ def _config(**step_4_config):
     return {"calibration_name": CALIBRATION, "step_4_config": step_4_config}
 
 
-@pytest.mark.parametrize("calibration", ["EcalPedestals", "BeamSpot", "SiStripBad"])
-def test_the_calibrations_spell_out_the_default_policies(isolated_env, calibration):
-    """Real window sizes are a physics decision, to be made per calibration."""
+EVERY_10_LS = HarvestPolicy(harvest_interval=HarvestInterval(min=10, max=10))
+
+
+@pytest.mark.parametrize(
+    "calibration, policy, upload_policy",
+    [
+        ("EcalPedestals", EVERY_10_LS, BY_LAST_LS),
+        ("BeamSpot", HarvestPolicy(), UploadPolicy()),  # ByLumi: its harvester sets its IOVs itself
+        ("SiStripBad", EVERY_10_LS, BY_LAST_LS),
+    ],
+)
+def test_the_calibrations_spell_out_their_policies(isolated_env, calibration, policy, upload_policy):
+    """Real window sizes are a physics decision, to be made per calibration: the run-based two harvest the whole run
+    every 10 LS and upload it at the last LS harvested minus 5."""
     calib_config = config.load_calibration_config(calibration)
     assert {"harvest", "upload"} <= set(calib_config["step_4_config"])
-    assert harvest_plan.policy_from_config(calib_config) == HarvestPolicy()
-    assert harvest_plan.upload_policy_from_config(calib_config) == UploadPolicy()
+    assert harvest_plan.policy_from_config(calib_config) == policy
+    assert harvest_plan.upload_policy_from_config(calib_config) == upload_policy
 
 
 def test_without_harvest_or_upload_blocks_the_policies_are_the_defaults():

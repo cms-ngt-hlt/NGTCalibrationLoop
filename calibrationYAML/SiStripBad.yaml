@@ -53,13 +53,14 @@ step_4_config:
   metadata_filename: "NGTCalibSiStripBad.txt"
   final_db_name: "NGTCalibSiStripBad.db"
 
-  # Which windows are harvested, and which payloads uploaded (ngt_calibration_loop/harvest_plan.py): its defaults
+  # Which windows are harvested, and which payloads uploaded (ngt_calibration_loop/harvest_plan.py): every 10 LS, at
+  # the last LS harvested minus 5
   harvest:
     window_range: from_run_start     # The whole run so far; {last_ls: N}: the N LS ending at each window's end
     harvest_interval:                # How far each window's end moves on from the last one's
       unit: ls                       # ls: LS numbers; processed_ls: LS with data
-      min: 1                         # No window ending fewer units on; a rest below it waits for more
-      max: null                      # A backlog cut into tiles of max, which a hook can't veto; null: one window
+      min: 10                        # No window ending fewer units on; a rest below it waits for more
+      max: 10                        # A backlog cut into tiles of max, which a hook can't veto; null: one window
       grid: false                    # true: windows end on a fixed grid, every min LS from the run's first
     min_available_percent: [1, 100]  # Each entry harvests a window again, once that % of its LS is available
     run_end_window: true             # Once the run is over, a last window ending at its last LS
@@ -68,7 +69,7 @@ step_4_config:
     max_active_runs: 1               # Harvest DAG runs at once: above 1, one plans while another harvests
     min_period_seconds: 0            # Airflow 3.4: at most one harvest DAG run per period; 0: no limit
   upload:
-    iov: run                         # run: since = the run (none for BeamSpot); first_harvested_ls, last_harvested_ls:
+    iov: last_harvested_ls           # run: since = the run (none for BeamSpot); first_harvested_ls, last_harvested_ls:
                                      # run << 32 | the window's first LS, or the last its files hold, minus since_offset
-    since_offset: 0                  # Under the LS IOVs: how many LS before that LS the since is (at least LS 1)
+    since_offset: 5                  # Under the LS IOVs: how many LS before that LS the since is (at least LS 1)
     min_period_seconds: 0            # Airflow 3.4: at most one upload DAG run per period; 0: no limit

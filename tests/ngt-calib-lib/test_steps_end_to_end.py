@@ -1,7 +1,7 @@
 """One file through steps 2, 3 and 4 as the DAGs run them (ngt_calibration_loop.run_step), with every job script run for
 real, in the scenario player's scratch environment (sim_env.sh's sim_setup) and against its dummy conditions DB.
 
-- By default, on its fake toolchain: a placeholder for LS 51-54, in seconds, its Step 4 the batch the harvest planner
+- By default, on its fake toolchain: a placeholder for LS 51-60, in seconds, its Step 4 the batch the harvest planner
   plans for it (harvest_plan.plan_calibration, run_step.harvest_batch and upload_batch).
 - With `pytest -m cmssw`, on a real file with real CMSSW: the real-cmssw scenario's run, lumisections and
   calibration_config, on the file NGT_TEST_INPUT names. Run it in a shell where cmsset_default.sh was sourced and a
@@ -91,16 +91,17 @@ def fake_toolchain(tmp_path, monkeypatch):
 
 
 def test_one_file_through_every_step_on_the_fake_toolchain(fake_toolchain):
-    file_path = _seed(fake_toolchain, 398601, "51-54")
+    """10 LS, EcalPedestals' interval: one window, uploaded at its last LS minus 5, as its YAML says."""
+    file_path = _seed(fake_toolchain, 398601, "51-60")
 
     harvested, uploaded = _through_every_step(398601, file_path)
 
     (row,) = fake_conddb.read_ledger()
-    assert (row["calibration"], row["run"], row["lumisections"]) == (CALIBRATION, 398601, [51, 52, 53, 54])
+    assert (row["calibration"], row["run"], row["lumisections"]) == (CALIBRATION, 398601, list(range(51, 61)))
     payload_lumisections = lineage.read(harvested["payload"])["lumisections"]
     assert payload_lumisections == row["lumisections"], "the library's lineage agrees with the fakes"
     assert Path(row["job_dir"]).resolve() == Path(harvested["payload"]).parent.resolve(), "from the batch's job dir"
-    assert (uploaded["since"], uploaded["sha256"]) == (398601, harvested["sha256"])
+    assert (uploaded["since"], uploaded["sha256"]) == (398601 << 32 | 55, harvested["sha256"])
 
 
 @pytest.mark.cmssw

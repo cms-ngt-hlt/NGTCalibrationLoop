@@ -24,7 +24,7 @@ calibration_config:
     step_4_config:
       harvest: {window_range: {last_ls: 4}, harvest_interval: {min: 4, max: 4, grid: true},
                 min_available_percent: [100], max_active_runs: 2}
-      upload: {iov: first_harvested_ls}
+      upload: {iov: first_harvested_ls, since_offset: 0}
 
 faults:
   - {target: cmsrun, mode: exit_code, exit_code: 1, calibration: SiStripBad, run: 399000, step: step4, at: 0}
