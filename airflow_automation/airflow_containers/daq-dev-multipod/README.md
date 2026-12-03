@@ -171,7 +171,7 @@ placeholder files, so the player refuses them.
 ```bash
 export NS=ngt-sakura-airflow-cmssw
 kubectl create namespace $NS
-# Step 1's Secret, in this namespace. values.yaml's image is 3.4.0-1, with everything below. Then:
+# Step 1's Secret, in this namespace. values.yaml's image is 3.4.0-2, with everything below. Then:
 helm install ngt airflow_automation/airflow_containers/multipod-helm -n $NS \
   -f airflow_automation/airflow_containers/daq-dev-multipod/values.yaml \
   -f airflow_automation/airflow_containers/multipod-helm/values-step-pods.yaml \
